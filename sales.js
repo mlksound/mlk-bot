@@ -6088,6 +6088,26 @@ function isSubstantiveInitialMessage(message) {
 }
 
 
+// Определяем сообщение, которое состоит только из приветствия.
+// В этом случае сначала отправляем стартовое приветствие с кнопками,
+// а само приветствие клиента не передаём DeepSeek как ответ на ещё не отправленное сообщение.
+function isGreetingOnlyMessage(message) {
+
+    if (message?.type !== 'text') return false;
+
+    const text = String(message?.text || '')
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/[!,.?;:()[\]{}"'«»—–-]/g, ' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+
+    if (!text) return false;
+
+    return /^(?:(?:добрый день|доброе утро|добрый вечер|здравствуйте|здравствуй|привет|доброго времени суток|день добрый|вечер добрый)(?:\\s+(?:дмитрий|дима))?\\s*)+$/.test(text);
+}
+
+
 // ============================================================
 // START ACTIONS
 // ============================================================
@@ -7474,6 +7494,13 @@ async function processSalesMessageInner(
 
             initialGreeting =
                 startResult.text;
+
+            // Если первое сообщение клиента — только приветствие,
+            // не обрабатываем его как ответ на приветствие Дмитрия.
+            // processStart уже сохранил и подготовил стартовое сообщение.
+            if (isGreetingOnlyMessage(normalized)) {
+                return startResult;
+            }
 
             state =
                 await hydrateSalesState(
