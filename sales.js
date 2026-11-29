@@ -770,7 +770,7 @@ function parseRussianDateRange(text) {
         декабря: 12, декабрь: 12, декабре: 12
     };
     const monthPattern = Object.keys(months).join('|');
-    const re = new RegExp('(?:с|с\\s*)\\s*(\\d{1,2})\\s+(' + monthPattern + ')(?:\\s+(\\d{4}))?\\s+(?:по|до|—|-)\\s*(\\d{1,2})(?:\\s+(' + monthPattern + '))?(?:\\s+(\\d{4}))?', 'i');
+    const re = new RegExp('(?:с|с\s*)\s*(\\d{1,2})\s+(' + monthPattern + ')(?:\s+(\\d{4}))?\s+(?:по|до|—|-)\s*(\\d{1,2})(?:\s+(' + monthPattern + '))?(?:\s+(\\d{4}))?', 'i');
     const m = value.match(re);
     if (!m) return null;
     const startDay = Number(m[1]);
@@ -803,7 +803,7 @@ function parseRussianDateMentions(text) {
         ноября: 11, ноябрь: 11, ноябре: 11, декабря: 12, декабрь: 12, декабре: 12
     };
     const monthPattern = Object.keys(months).join('|');
-    const regex = new RegExp('\\b(\\d{1,2})\\s*(' + monthPattern + ')(?:\\s+(\\d{4}))?', 'gi');
+    const regex = new RegExp('\\b(\\d{1,2})\s*(' + monthPattern + ')(?:\s+(\\d{4}))?', 'gi');
     const matches = [...value.matchAll(regex)];
     const today = new Date();
     return matches.map((match, index) => {
@@ -6099,12 +6099,12 @@ function isGreetingOnlyMessage(message) {
         .toLowerCase()
         .replace(/ё/g, 'е')
         .replace(/[!,.?;:()[\]{}"'«»—–-]/g, ' ')
-        .replace(/\\s+/g, ' ')
+        .replace(/\s+/g, ' ')
         .trim();
 
     if (!text) return false;
 
-    return /^(?:(?:добрый день|доброе утро|добрый вечер|здравствуйте|здравствуй|привет|доброго времени суток|день добрый|вечер добрый)(?:\\s+(?:дмитрий|дима))?\\s*)+$/.test(text);
+    return /^(?:(?:добрый день|доброе утро|добрый вечер|здравствуйте|здравствуй|привет|доброго времени суток|день добрый|вечер добрый)(?:\s+(?:дмитрий|дима))?\s*)+$/.test(text);
 }
 
 
@@ -6739,16 +6739,16 @@ function cleanAcknowledgementText(text) {
     // «Зафиксировал: зафиксировал — персонал...» -> «Зафиксировал: персонал...».
     // DeepSeek иногда возвращает подтверждение и в начале, и внутри сформированной фразы.
     value = value.replace(
-        new RegExp('^(\\s*' + ack + ')\\s*[:,]\\s*' + ack + '\\s*[:;,—–-]\\s*', 'i'),
+        new RegExp('^(\s*' + ack + ')\s*[:,]\s*' + ack + '\s*[:;,—–-]\s*', 'i'),
         '$1: '
     );
 
     // «... — зафиксировал» и «... . Зафиксировал» не должны дублировать подтверждение.
-    value = value.replace(new RegExp('\\s*[—–-]\\s*' + ack + '[.!?]*\\s*$', 'i'), '.');
-    value = value.replace(new RegExp('([.!?])\\s*' + ack + '[.!?]*\\s*$', 'i'), '$1');
+    value = value.replace(new RegExp('\s*[—–-]\s*' + ack + '[.!?]*\s*$', 'i'), '.');
+    value = value.replace(new RegExp('([.!?])\s*' + ack + '[.!?]*\s*$', 'i'), '$1');
 
     // «Зафиксировал: спектакль. Записал.» -> одно подтверждение.
-    const duplicate = value.match(new RegExp('^\\s*(' + ack + ')\\s*[:,!]\\s*(.+?)\\.\\s*' + ack + '[.!?]*\\s*$', 'i'));
+    const duplicate = value.match(new RegExp('^\s*(' + ack + ')\s*[:,!]\s*(.+?)\\.\s*' + ack + '[.!?]*\s*$', 'i'));
     if (duplicate) value = `${duplicate[1][0].toUpperCase()}${duplicate[1].slice(1)}: ${duplicate[2].trim()}.`;
 
     // Только пробелы и табуляции: переводы строк (абзацы, списки) не трогаем.
