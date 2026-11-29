@@ -7410,6 +7410,34 @@ async function processSalesMessageInner(
 
 
     // --------------------------------------------------------
+    // INITIAL GREETING DIAGNOSTICS (temporary, no behavior changes)
+    // --------------------------------------------------------
+
+    const diagnosticHistoryLength =
+        Array.isArray(state.history) ? state.history.length : -1;
+
+    const diagnosticSubstantiveInitial =
+        isSubstantiveInitialMessage(normalized);
+
+    const diagnosticSelectedGreeting =
+        diagnosticHistoryLength === 0
+            ? (diagnosticSubstantiveInitial ? 'compact' : 'full')
+            : 'none';
+
+    console.log(
+        '[SALES] Initial greeting diagnostic:',
+        JSON.stringify({
+            clientKey: String(clientId || '').slice(-6),
+            historyLength: diagnosticHistoryLength,
+            messageType: normalized.type || 'unknown',
+            textLength: String(normalized.text || '').length + String(normalized.fileText || '').length,
+            isSubstantiveInitial: diagnosticSubstantiveInitial,
+            selectedGreeting: diagnosticSelectedGreeting
+        })
+    );
+
+
+    // --------------------------------------------------------
     // START
     // --------------------------------------------------------
 
