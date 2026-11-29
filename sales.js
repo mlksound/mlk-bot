@@ -6686,6 +6686,19 @@ function varyAcknowledgement(text, state) {
 }
 
 
+// Удаляет только приветствие в самом начале ответа DeepSeek,
+// если Sales Engine уже добавил своё стартовое приветствие перед ним.
+// Остальной текст ответа и приветствия внутри содержательной фразы не трогаем.
+function removeLeadingGreetingWhenInitialGreetingExists(text) {
+    let value = String(text || '').trim();
+    if (!value) return '';
+
+    const greetingPattern = /^\s*(?:добрый\s+(?:день|вечер|утро)|здравствуйте|здравствуй|привет(?:ствую)?)(?:\s*,?\s+[A-ZА-ЯЁ][A-ZА-ЯЁa-zа-яё-]*)?[!,.…]+(?:\s*[\u{1F300}-\u{1FAFF}])?\s*/iu;
+    value = value.replace(greetingPattern, '').trim();
+
+    return value;
+}
+
 function cleanAcknowledgementText(text) {
     let value = String(text || '').trim();
     if (!value) return '';
@@ -7407,34 +7420,6 @@ async function processSalesMessageInner(
         );
 
     ensureStateExtras(state);
-
-
-    // --------------------------------------------------------
-    // INITIAL GREETING DIAGNOSTICS (temporary, no behavior changes)
-    // --------------------------------------------------------
-
-    const diagnosticHistoryLength =
-        Array.isArray(state.history) ? state.history.length : -1;
-
-    const diagnosticSubstantiveInitial =
-        isSubstantiveInitialMessage(normalized);
-
-    const diagnosticSelectedGreeting =
-        diagnosticHistoryLength === 0
-            ? (diagnosticSubstantiveInitial ? 'compact' : 'full')
-            : 'none';
-
-    console.log(
-        '[SALES] Initial greeting diagnostic:',
-        JSON.stringify({
-            clientKey: String(clientId || '').slice(-6),
-            historyLength: diagnosticHistoryLength,
-            messageType: normalized.type || 'unknown',
-            textLength: String(normalized.text || '').length + String(normalized.fileText || '').length,
-            isSubstantiveInitial: diagnosticSubstantiveInitial,
-            selectedGreeting: diagnosticSelectedGreeting
-        })
-    );
 
 
     // --------------------------------------------------------
@@ -8828,10 +8813,15 @@ addHistory(
             finalAssistantText = questionToAppend || 'Спасибо. Информация зафиксирована.';
         }
 
-        // При первом сообщении после тихого завершения заявки приветствие уже
-        // включено в ответ. Отдельное «Записал.» перед первым вопросом здесь
-        // неуместно: клиент ещё не сообщил никаких данных по новой заявке.
+        // Стартовое приветствие уже будет добавлено ниже отдельным блоком.
+        // DeepSeek может принять первое сообщение клиента за ответ на уже
+        // отправленное приветствие и начать свой текст с повторного «Добрый день».
+        // Убираем только начальную фразу-приветствие, не затрагивая содержание.
         if (initialGreeting) {
+            finalAssistantText = removeLeadingGreetingWhenInitialGreetingExists(finalAssistantText);
+
+            // На первом сообщении после тихого завершения заявки отдельное
+            // подтверждение перед первым вопросом тоже неуместно.
             finalAssistantText = finalAssistantText.replace(
                 /^\s*(?:Записал(?:а)?|Зафиксировал(?:а)?|Хорошо|Отлично|Понял(?:а)? вас|Понял(?:а)?)[.!,:—–-]*\s*(?:\n\s*\n|\n)/i,
                 ''
