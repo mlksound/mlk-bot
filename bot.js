@@ -5033,10 +5033,8 @@ async function processTelegramCallback(
                 'AI'
             );
 
-            await sendTelegramMessage(
-                clientId,
-                'Текущая заявка закрыта. Если появится новый проект или запрос, просто напишите — Дмитрий поможет оформить новую заявку.'
-            );
+            // Клиенту ничего не отправляем: закрытие происходит тихо.
+            // Режим AI уже включён, следующее сообщение начнёт новый диалог.
 
             const codeText = closed?.closedApplicationCode
                 ? `

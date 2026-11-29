@@ -6028,6 +6028,19 @@ function actionToText(
 // START MESSAGE
 // ============================================================
 
+function getIdentityIntroduction(state) {
+
+    const name =
+        state.client.name ||
+        '';
+
+    return `Здравствуйте${
+        name
+            ? `, ${name}`
+            : ''
+    }! Я Дмитрий, AI-консультант MLK по техническому оснащению мероприятий. Помогу собрать детали проекта и подготовить заявку для команды MLK.`;
+}
+
 function getGreeting(
     state
 ) {
@@ -6051,6 +6064,27 @@ function getGreeting(
 Если готовых материалов нет — можем просто обсудить проект здесь, в удобном для вас формате.
 
 Как вам удобнее начать?`;
+}
+
+// Определяем, начал ли клиент сразу описывать проект.
+// Не пытаемся оценивать полноту заявки: достаточно понять, что это уже
+// содержательный запрос, а не приветствие или короткий общий вопрос.
+function isSubstantiveInitialMessage(message) {
+
+    const text = [
+        message?.text || '',
+        message?.fileText || ''
+    ].join(' ').trim();
+
+    if (!text) return false;
+
+    if (message?.type === 'file') return true;
+
+    if (text.length >= 90) return true;
+
+    const projectDetailsPattern = /(?:аренд|прокат|экран|сцен|ферм|звук|свет|микшер|проектор|пульт|оборудован|монтаж|демонтаж|мероприят|конференц|выстав|стенд|площадк|манеж|декабр|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр|ноябр|дат|числ)[а-яё]*/i;
+
+    return projectDetailsPattern.test(text);
 }
 
 
@@ -6159,10 +6193,9 @@ async function processStart(
     state.history = previousHistory.slice(-MAX_HISTORY);
 
 
-    const text =
-        getGreeting(
-            state
-        );
+    const text = options.compactGreeting
+        ? getIdentityIntroduction(state)
+        : getGreeting(state);
 
 
     addHistory(
@@ -7420,7 +7453,10 @@ async function processSalesMessageInner(
             const startResult =
                 await processStart(
                     clientId,
-                    clientName
+                    clientName,
+                    {
+                        compactGreeting: isSubstantiveInitialMessage(normalized)
+                    }
                 );
 
             initialGreeting =
@@ -8762,6 +8798,16 @@ addHistory(
 
         if (!finalAssistantText) {
             finalAssistantText = questionToAppend || 'Спасибо. Информация зафиксирована.';
+        }
+
+        // При первом сообщении после тихого завершения заявки приветствие уже
+        // включено в ответ. Отдельное «Записал.» перед первым вопросом здесь
+        // неуместно: клиент ещё не сообщил никаких данных по новой заявке.
+        if (initialGreeting) {
+            finalAssistantText = finalAssistantText.replace(
+                /^\s*(?:Записал(?:а)?|Зафиксировал(?:а)?|Хорошо|Отлично|Понял(?:а)? вас|Понял(?:а)?)[.!,:—–-]*\s*(?:\n\s*\n|\n)/i,
+                ''
+            ).trim();
         }
 
 
