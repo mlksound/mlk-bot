@@ -6138,11 +6138,21 @@ async function processStart(
         ? existing.history.slice()
         : [];
 
+    // Контакты относятся к клиенту, а не к отдельной заявке.
+    // При перезапуске очищаем проектные поля, но сохраняем имя и контакты.
+    const savedClientName =
+        clientName || existing.client?.name || '';
+    const savedClientContacts =
+        existing.client?.contacts || '';
+
     const state =
         resetSalesClient(
             clientId,
-            clientName
+            savedClientName
         );
+
+    state.client.name = savedClientName;
+    state.client.contacts = savedClientContacts;
 
     // Новая заявка получает чистые проектные поля, но история общения
     // с клиентом сохраняется и остаётся доступной Дмитрию и менеджеру.
@@ -8834,6 +8844,40 @@ function processStartQueued(clientId, clientName = '', options = {}) {
     return runInClientQueue(clientId, () => processStart(clientId, clientName, options));
 }
 
+// Закрывает текущую заявку, не удаляя историю переписки из client_messages.
+// Оперативная история Sales Engine очищается, чтобы следующий запрос
+// начинался как новый сценарий, а постоянные контакты клиента сохранялись.
+async function finishSalesApplicationInner(clientId) {
+    const existing = await hydrateSalesState(clientId);
+    ensureStateExtras(existing);
+
+    const clientName = existing.client?.name || '';
+    const clientContacts = existing.client?.contacts || '';
+    const closedApplicationCode = existing.applicationCode || '';
+
+    // Перед сбросом гарантируем, что последняя оперативная история
+    // добавлена в независимый архив client_messages.
+    await persistSalesState(existing);
+
+    const state = resetSalesClient(clientId, clientName);
+    state.client.name = clientName;
+    state.client.contacts = clientContacts;
+    state.history = [];
+    state.updatedAt = new Date().toISOString();
+
+    await persistSalesState(state);
+
+    return {
+        closedApplicationCode,
+        clientName,
+        hasContacts: Boolean(clientContacts)
+    };
+}
+
+function finishSalesApplication(clientId) {
+    return runInClientQueue(clientId, () => finishSalesApplicationInner(clientId));
+}
+
 function processBusinessMessage(clientId, message = {}) {
     return runInClientQueue(clientId, async () => {
         const clientName = String(message.clientName || '');
@@ -8884,6 +8928,8 @@ module.exports = {
     processBusinessMessage,
 
     processStart: processStartQueued,
+
+    finishSalesApplication,
 
     recordExternalMessage,
 

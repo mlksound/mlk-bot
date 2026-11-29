@@ -42,6 +42,7 @@ const crypto = require('crypto');
 const {
     processSalesMessage,
     processBusinessMessage,
+    finishSalesApplication,
     recordExternalMessage
 } = require('./sales.js');
 
@@ -3586,6 +3587,13 @@ async function mirrorToAdmin(
 
                                     callback_data:
                                         `ai:${clientId}`
+                                },
+                                {
+                                    text:
+                                        '🏁 Завершить диалог',
+
+                                    callback_data:
+                                        `finish:${clientId}`
                                 }
 
                             ]
@@ -3965,6 +3973,8 @@ async function processTelegramAdminMessage(
                     inline_keyboard: [[
                         { text: '👤 Передать менеджеру', callback_data: `manager:${route.clientId}` },
                         { text: '🤖 Вернуть AI', callback_data: `ai:${route.clientId}` }
+                    ], [
+                        { text: '🏁 Завершить диалог', callback_data: `finish:${route.clientId}` }
                     ]]
                 }
             }
@@ -5007,6 +5017,44 @@ async function processTelegramCallback(
             callbackChatId,
             `AI включён для ${clientId}`
         );
+
+    } else if (action === 'finish') {
+
+        await answerTelegramCallback(
+            callbackQuery.id,
+            'Текущая заявка закрывается'
+        );
+
+        try {
+            const closed = await finishSalesApplication(clientId);
+
+            setClientMode(
+                clientId,
+                'AI'
+            );
+
+            await sendTelegramMessage(
+                clientId,
+                'Текущая заявка закрыта. Если появится новый проект или запрос, просто напишите — Дмитрий поможет оформить новую заявку.'
+            );
+
+            const codeText = closed?.closedApplicationCode
+                ? `
+Закрыта заявка: ${closed.closedApplicationCode}`
+                : '';
+
+            await sendTelegramMessage(
+                callbackChatId,
+                `Диалог завершён, режим AI включён для ${clientId}.${codeText}`
+            );
+
+        } catch (e) {
+            error('❌ Failed to finish client application:', clientId, e.message);
+            await sendTelegramMessage(
+                callbackChatId,
+                `Не удалось закрыть заявку для ${clientId}: ${e.message}`
+            );
+        }
     }
 }
 
