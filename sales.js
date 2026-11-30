@@ -770,7 +770,7 @@ function parseRussianDateRange(text) {
         декабря: 12, декабрь: 12, декабре: 12
     };
     const monthPattern = Object.keys(months).join('|');
-    const re = new RegExp('(?:с|с\s*)\s*(\\d{1,2})\s+(' + monthPattern + ')(?:\s+(\\d{4}))?\s+(?:по|до|—|-)\s*(\\d{1,2})(?:\s+(' + monthPattern + '))?(?:\s+(\\d{4}))?', 'i');
+    const re = new RegExp('(?:с|с\\s*)\\s*(\\d{1,2})\\s+(' + monthPattern + ')(?:\\s+(\\d{4}))?\\s+(?:по|до|—|-)\\s*(\\d{1,2})(?:\\s+(' + monthPattern + '))?(?:\\s+(\\d{4}))?', 'i');
     const m = value.match(re);
     if (!m) return null;
     const startDay = Number(m[1]);
@@ -803,7 +803,7 @@ function parseRussianDateMentions(text) {
         ноября: 11, ноябрь: 11, ноябре: 11, декабря: 12, декабрь: 12, декабре: 12
     };
     const monthPattern = Object.keys(months).join('|');
-    const regex = new RegExp('\\b(\\d{1,2})\s*(' + monthPattern + ')(?:\s+(\\d{4}))?', 'gi');
+    const regex = new RegExp('\\b(\\d{1,2})\\s*(' + monthPattern + ')(?:\\s+(\\d{4}))?', 'gi');
     const matches = [...value.matchAll(regex)];
     const today = new Date();
     return matches.map((match, index) => {
@@ -1234,7 +1234,7 @@ function inferEventTypeFromText(text) {
     if (!value) return null;
     const rules = [
         { category: 'exhibitions', re: /(?:выставк|стенд(?:а|е|ы|ов)?(?:\s+(?:компани|фирм|бренд)[а-я]*)?|экспозици|промо[- ]?зон|выставочн)/i },
-        { category: 'sports', re: /(?:спортивн|матч|турнир|спартакиад|марафон)/i },
+        { category: 'sports', re: /(?:спортивн|матч|турнир|спартакиад|марафон|легк[а-яё]*\s+атлетик[а-яё]*)/i },
         { category: 'corporate', re: /(?:корпоратив|юбиле|свадьб|тимбилдинг|награждени|открыти\s+(?:магазин|заведени))/i },
         { category: 'conferences', re: /(?:конференц|презентац|форум|саммит|конгресс|семинар|телевизионн|tv[- ]?проект|пресс[- ]конференц)/i },
         { category: 'concerts', re: /(?:спектакл|театр|опера|балет|концерт|фестивал|шоу[- ]?программ|выступлени|open\s*air)/i }
@@ -1933,6 +1933,19 @@ function mergeProjectData(
         if (p.equipment.length && state.deferredFields) {
             delete state.deferredFields.equipment;
         }
+    }
+
+    // Описание сцены/подиума само по себе подтверждает направление stage.
+    // Иначе cleanDependentFields() удалит stageDetails, если модель не вернула
+    // категорию equipment в том же extraction.
+    const hasStageDescription = Boolean(
+        p.stageDetails && normalizeNotRequired(p.stageDetails) !== 'not_required'
+    );
+    if (hasStageDescription) {
+        if (!Array.isArray(p.equipment)) p.equipment = [];
+        if (!p.equipment.includes('stage')) p.equipment.push('stage');
+        state.confirmationStatus.equipment = state.confirmationStatus.stageDetails || 'confirmed';
+        if (state.deferredFields) delete state.deferredFields.equipment;
     }
 }
 
@@ -8780,7 +8793,7 @@ addHistory(
         const optionalStep = requiredMissing.length ? null : getPendingOptionalStep(state);
         const applicationComplete = !requiredMissing.length && !optionalStep;
 
-        const questionToAppend = suppressControlledQuestion ? '' : (controlledQuestion || '');
+        const questionToAppend = (suppressControlledQuestion || isQuestionIntent) ? '' : (controlledQuestion || '');
         const applicationChanged = applicationSnapshot(state) !== applicationBeforeMessage;
 
         if (questionToAppend && !deterministicReply) {
