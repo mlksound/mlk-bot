@@ -55,7 +55,10 @@ const {
     loadTelegramBusinessRoutes,
     saveTelegramBusinessRoute,
     loadClientModes,
-    saveClientMode
+    saveClientMode,
+    claimTelegramUpdate,
+    markTelegramUpdateProcessed,
+    markTelegramUpdateFailed
 } = require('./storage.js');
 
 // ============================================================
@@ -1374,20 +1377,29 @@ async function sendTelegramMessage(
 
     let last = null;
 
-    for (const chunk of chunks) {
+    for (let index = 0; index < chunks.length; index++) {
+        const chunk = chunks[index];
+        const chunkExtra = index === chunks.length - 1 ? extra : {};
+        last = await telegramCall('sendMessage', {
+            chat_id: target.chatId,
+            text: chunk,
+            ...chunkExtra,
+            ...(target.businessConnectionId
+                ? { business_connection_id: target.businessConnectionId }
+                : {})
+        });
+    }
 
-        last =
-            await telegramCall(
-                'sendMessage',
-                {
-                    chat_id: target.chatId,
-                    text: chunk,
-                    ...extra,
-                    ...(target.businessConnectionId
-                        ? { business_connection_id: target.businessConnectionId }
-                        : {})
-                }
-            );
+    const hasInlineKeyboard = Array.isArray(extra?.reply_markup?.inline_keyboard)
+        && extra.reply_markup.inline_keyboard.length > 0;
+    if (hasInlineKeyboard && last?.result?.message_id) {
+        activeSalesKeyboardMessages.set(String(chatId), {
+            chatId: target.chatId,
+            messageId: last.result.message_id,
+            businessConnectionId: target.businessConnectionId || null
+        });
+    } else if (!hasInlineKeyboard) {
+        await retireActiveSalesKeyboard(String(chatId));
     }
 
     return last;
@@ -2076,6 +2088,13 @@ async function editTelegramMessageReplyMarkup(
 // Убирает кнопки под сообщением после ответа клиента, чтобы нельзя было нажать их позже.
 async function hideCallbackKeyboard(callbackQuery) {
 
+    const callbackChatId = String(callbackQuery?.message?.chat?.id || '');
+    const callbackBusinessConnectionId = String(callbackQuery?.message?.business_connection_id || '');
+    const callbackClientId = callbackBusinessConnectionId
+        ? `business:${callbackBusinessConnectionId}:${callbackChatId}`
+        : callbackChatId;
+    if (callbackClientId) activeSalesKeyboardMessages.delete(callbackClientId);
+
     try {
 
         await editTelegramMessageReplyMarkup(
@@ -2622,6 +2641,10 @@ async function askDeepSeek(userText) {
 // ============================================================
 
 const clients = new Map();
+
+// Latest bot message carrying an inline keyboard per client. Used to retire
+// stale menus when the client answers with ordinary text instead of a button.
+const activeSalesKeyboardMessages = new Map();
 
 const adminMessageMap =
     new Map();
@@ -3625,6 +3648,29 @@ async function mirrorToAdmin(
     }
 }
 
+// Remove the most recently displayed Sales Engine keyboard when the client
+// sends text/media instead of pressing one of its buttons. Old Telegram
+// messages remain in the chat, but their buttons can no longer be activated.
+async function retireActiveSalesKeyboard(clientId) {
+    const key = String(clientId || '');
+    const active = activeSalesKeyboardMessages.get(key);
+    if (!active) return;
+    activeSalesKeyboardMessages.delete(key);
+    try {
+        await telegramCall('editMessageReplyMarkup', {
+            chat_id: active.chatId,
+            message_id: active.messageId,
+            ...(active.businessConnectionId
+                ? { business_connection_id: active.businessConnectionId }
+                : {}),
+            reply_markup: { inline_keyboard: [] }
+        });
+    } catch (error) {
+        // A keyboard may already have been removed or its message may be too old.
+        warn('Could not retire previous Sales keyboard:', error.message);
+    }
+}
+
 // ============================================================
 // 13. TELEGRAM CLIENT MESSAGE
 // ============================================================
@@ -3661,6 +3707,9 @@ async function processTelegramClientMessage(
     ) {
         return;
     }
+
+    // Any new client message supersedes the last visible quick-reply menu.
+    await retireActiveSalesKeyboard(clientId);
 
     const client =
         getClient(clientId);
@@ -4195,6 +4244,46 @@ async function relaySalesCallbackToBitrix(clientId, clientText, result, callback
 // 15. TELEGRAM CALLBACK
 // ============================================================
 
+function getMinskDateParts(date = new Date()) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Minsk',
+        year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(date);
+    return Object.fromEntries(parts.map(part => [part.type, part.value]));
+}
+
+function getMinskTodayISO() {
+    const values = getMinskDateParts();
+    return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getMinskNowAsLocalDate() {
+    const values = getMinskDateParts();
+    return new Date(Number(values.year), Number(values.month) - 1, Number(values.day));
+}
+
+function isValidFutureCalendarDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+    const [year, month, day] = String(value).split('-').map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    const isRealDate = date.getUTCFullYear() === year
+        && date.getUTCMonth() === month - 1
+        && date.getUTCDate() === day;
+    return isRealDate && value >= getMinskTodayISO();
+}
+
+function isValidFutureCalendarDateTime(dateValue, hour, minute) {
+    if (!isValidFutureCalendarDate(dateValue)) return false;
+    if (dateValue > getMinskTodayISO()) return true;
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Europe/Minsk', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    }).formatToParts(new Date());
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    const nowMinutes = Number(values.hour) * 60 + Number(values.minute);
+    const selectedMinutes = Number(hour) * 60 + Number(minute);
+    return selectedMinutes >= nowMinutes + (Number(values.second) > 0 ? 1 : 0);
+}
+
 async function processTelegramCallback(
     callbackQuery
 ) {
@@ -4543,7 +4632,7 @@ async function processTelegramCallback(
             ) {
 
                 const now =
-                    new Date();
+                    getMinskNowAsLocalDate();
 
                 const year =
                     now.getFullYear();
@@ -4665,7 +4754,7 @@ async function processTelegramCallback(
             ) {
 
                 const now =
-                    new Date();
+                    getMinskNowAsLocalDate();
 
                 const date =
                     salesDateValue(
@@ -4707,22 +4796,21 @@ async function processTelegramCallback(
                     parts[4];
 
 
-                if (
-                    !selectedDate
-                ) {
+                if (!isValidFutureCalendarDate(selectedDate)) {
+                    await answerTelegramCallback(
+                        callbackQuery.id,
+                        'Выберите корректную дату не раньше сегодняшнего дня',
+                    );
                     return;
                 }
-
 
                 await answerTelegramCallback(
                     callbackQuery.id,
                     'Дата выбрана'
                 );
 
-
                 await editTelegramMessageReplyMarkup(
                     callbackQuery,
-
                     buildSalesTimePicker(
                         calendarTag,
                         selectedDate
@@ -4800,17 +4888,24 @@ async function processTelegramCallback(
                     parts[6];
 
 
+                const hourNumber = Number(hour);
+                const minuteNumber = Number(minute);
                 if (
-                    !selectedDate ||
-                    !hour ||
-                    !minute
+                    !isValidFutureCalendarDate(selectedDate) ||
+                    !/^\d{2}$/.test(String(hour)) ||
+                    !/^\d{2}$/.test(String(minute)) ||
+                    hourNumber < 0 || hourNumber > 23 ||
+                    minuteNumber < 0 || minuteNumber > 59 ||
+                    !isValidFutureCalendarDateTime(selectedDate, hourNumber, minuteNumber)
                 ) {
+                    await answerTelegramCallback(
+                        callbackQuery.id,
+                        'Некорректная дата или время. Откройте календарь заново.'
+                    );
                     return;
                 }
 
-
-                const value =
-                    `${selectedDate} ${hour}:${minute}`;
+                const value = `${selectedDate} ${hour}:${minute}`;
 
 
                 await answerTelegramCallback(
@@ -5118,12 +5213,23 @@ async function telegramPoll() {
 
             for (const update of updates) {
 
-                telegramOffset =
-                    Number(
-                        update.update_id
-                    ) + 1;
-
+                let updateHandled = false;
+                let updateClaimed = false;
                 try {
+                    const claimResult = await claimTelegramUpdate(update.update_id);
+                    if (claimResult === false) {
+                        // This update was already completed by this or another process.
+                        updateHandled = true;
+                        telegramOffset = Number(update.update_id) + 1;
+                        continue;
+                    }
+                    if (claimResult === null) {
+                        // Another worker currently owns this update. Keep the offset
+                        // unchanged so Telegram can deliver it again after completion.
+                        await new Promise(resolve => setTimeout(resolve, 500));
+                        break;
+                    }
+                    updateClaimed = true;
 
                     if (
                         update.callback_query
@@ -5180,7 +5286,13 @@ async function telegramPoll() {
                         }
                     }
 
+                    await markTelegramUpdateProcessed(update.update_id);
+                    updateHandled = true;
                 } catch (e) {
+                    if (updateClaimed) {
+                        try { await markTelegramUpdateFailed(update.update_id, e.message); }
+                        catch (markError) { error('Could not mark Telegram update failed:', markError.message); }
+                    }
 
                     error(
                         'Telegram update error:',
@@ -5193,6 +5305,14 @@ async function telegramPoll() {
                             e.stack
                         );
                     }
+                }
+
+                if (updateHandled) {
+                    telegramOffset = Number(update.update_id) + 1;
+                } else {
+                    // Do not advance the offset past an update that failed.
+                    // The next polling request will receive it again.
+                    break;
                 }
             }
 

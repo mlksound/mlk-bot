@@ -286,8 +286,14 @@ function ensureStateExtras(state) {
     if (p.readyChoice === undefined) p.readyChoice = null;
     if (p.budget === undefined) p.budget = null;
     if (p.eventName === undefined) p.eventName = null;
-    if (!state.client) state.client = { id: '', name: '', contacts: '' };
+    if (!Array.isArray(p.constructionRentalNotes)) p.constructionRentalNotes = []; // legacy compatibility
+    if (!Array.isArray(p.additionalPeriods)) p.additionalPeriods = [];
+    if (!state.client) state.client = { id: '', name: '', contacts: '', company: '' };
     if (state.client.contacts === undefined) state.client.contacts = '';
+    if (state.client.company === undefined) state.client.company = '';
+    // Не удаляем совпадающий eventName автоматически: в старых заявках это
+    // может быть как дубль компании, так и настоящее название мероприятия.
+    // Дублирование скрывается в сводках/контексте, но исходное значение сохраняется.
     if (!state.optional || typeof state.optional !== 'object') {
         state.optional = { asked: null, budget: null, extra: null, contacts: null };
     }
@@ -383,40 +389,49 @@ async function hydrateSalesState(
 async function persistSalesState(
     state
 ) {
-    if (!state) {
-        return;
-    }
+    if (!state) return false;
 
-    try {
+    refreshApplicationCode(state);
 
-        refreshApplicationCode(state);
+    // Ограниченные повторы для временных сбоев Turso. Диалог не ждёт
+    // бесконечно, но ошибка больше не маскируется как успешное сохранение.
+    const maxAttempts = 3;
+    let lastError = null;
 
-        // Сначала сохраняем основное состояние как и раньше.
-        // Полный архив записываем отдельно: ошибка архива не должна
-        // мешать работе Sales Engine и сохранению текущей заявки.
-        await saveSalesState(
-            state
-        );
-
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            await saveClientMessages(
-                state.client.id,
-                Array.isArray(state.history) ? state.history : []
-            );
-        } catch (historyError) {
-            console.warn(
-                '⚠️ Client message archive save error:',
-                historyError.message
-            );
+            await saveSalesState(state);
+            state.persistenceStatus = 'saved';
+            state.persistenceError = null;
+            lastError = null;
+            break;
+        } catch (error) {
+            lastError = error;
+            console.warn(`⚠️ Sales State save attempt ${attempt}/${maxAttempts} failed:`, error.message);
+            if (attempt < maxAttempts) {
+                await new Promise(resolve => setTimeout(resolve, 250 * attempt));
+            }
         }
-
-    } catch (error) {
-
-        console.warn(
-            '⚠️ Sales State save error:',
-            error.message
-        );
     }
+
+    if (lastError) {
+        state.persistenceStatus = 'failed';
+        state.persistenceError = String(lastError.message || lastError).slice(0, 500);
+        console.error('❌ Sales State was NOT saved after retries:', state.persistenceError);
+        return false;
+    }
+
+    // Архив сообщений вторичен: его ошибка не отменяет успешное сохранение заявки.
+    try {
+        await saveClientMessages(
+            state.client.id,
+            Array.isArray(state.history) ? state.history : []
+        );
+    } catch (historyError) {
+        console.warn('⚠️ Client message archive save error:', historyError.message);
+    }
+
+    return true;
 }
 
 
@@ -437,7 +452,8 @@ function createSalesState(clientId, clientName = '') {
         client: {
             id: String(clientId || ''),
             name: clientName || '',
-            contacts: ''
+            contacts: '',
+            company: ''
         },
 
         project: {
@@ -483,6 +499,8 @@ function createSalesState(clientId, clientName = '') {
 
             budget: null,
             eventName: null,
+            constructionRentalNotes: [], // legacy compatibility; new periods use additionalPeriods
+            additionalPeriods: [],
 
             multiDay: null,
             readyChoice: null,
@@ -694,6 +712,14 @@ function hasDateOrDateTime(value) {
     return Boolean(parseIsoDateTime(value));
 }
 
+function getMinskDateOnly() {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Minsk', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return new Date(Number(values.year), Number(values.month) - 1, Number(values.day));
+}
+
 function normalizeExtractedDate(value, sourceText = '') {
     const normalized = String(value || '').trim();
     const match = normalized.match(/^(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2}))?$/);
@@ -701,7 +727,7 @@ function normalizeExtractedDate(value, sourceText = '') {
     let datePart = match[1];
     const explicitYear = /\b(?:19|20)\d{2}\b/.test(String(sourceText || ''));
     if (!explicitYear) {
-        const today = new Date();
+        const today = getMinskDateOnly();
         const candidate = parseIsoDateTime(datePart);
         const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
         if (candidate && candidate < todayStart) {
@@ -777,7 +803,7 @@ function parseRussianDateRange(text) {
     const startMonth = months[m[2]];
     const endDay = Number(m[4]);
     const endMonth = m[5] ? months[m[5]] : startMonth;
-    const now = new Date();
+    const now = getMinskDateOnly();
     let startYear = Number(m[3] || m[6] || now.getFullYear());
     let endYear = Number(m[6] || m[3] || startYear);
     if (!m[3] && !m[6]) {
@@ -805,7 +831,7 @@ function parseRussianDateMentions(text) {
     const monthPattern = Object.keys(months).join('|');
     const regex = new RegExp('\\b(\\d{1,2})\\s*(' + monthPattern + ')(?:\\s+(\\d{4}))?', 'gi');
     const matches = [...value.matchAll(regex)];
-    const today = new Date();
+    const today = getMinskDateOnly();
     return matches.map((match, index) => {
         const day = Number(match[1]);
         const month = months[match[2]];
@@ -1108,12 +1134,13 @@ function normalizeNumber(value) {
         .replace(',', '.')
         .trim();
 
-    const match = str.match(
-        /\d+(?:\.\d+)?/
-    );
+    // Не превращаем диапазоны («100–150», «2-3») в первое число.
+    // Поля, которые поддерживают диапазоны, обрабатывают их отдельно.
+    if (/^\s*\d+(?:\.\d+)?\s*[–—-]\s*\d+(?:\.\d+)?\s*$/.test(str)) return null;
 
-    if (!match) return null;
-
+    const matches = [...str.matchAll(/\d+(?:\.\d+)?/g)];
+    if (matches.length !== 1) return null;
+    const match = matches[0];
     const number = Number(match[0]);
 
     return Number.isFinite(number)
@@ -1260,6 +1287,143 @@ function inferEventTypeFromText(text) {
     return { category: found.category, original: original.slice(0, 120) };
 }
 
+// Дополнительные периоды аренды. Это снимок текущего набора периодов,
+// который DeepSeek возвращает с учётом currentProject. Отсутствующее поле
+// означает «не менять», пустой массив — явное отсутствие дополнительных периодов.
+function normalizeAdditionalPeriods(rawPeriods, sourceText = '') {
+    if (!Array.isArray(rawPeriods)) return undefined;
+    const grouped = new Map();
+    for (const rawPeriod of rawPeriods) {
+        if (!rawPeriod || typeof rawPeriod !== 'object') continue;
+        const dateStart = normalizeExtractedDate(rawPeriod.dateStart, sourceText);
+        const dateEnd = normalizeExtractedDate(rawPeriod.dateEnd || rawPeriod.dateStart, sourceText);
+        if (!dateStart || !dateEnd) continue;
+        const startDay = dateStart.slice(0, 10);
+        const endDay = dateEnd.slice(0, 10);
+        if (endDay < startDay) continue;
+        const key = `${startDay}|${endDay}`;
+        if (!grouped.has(key)) grouped.set(key, { dateStart, dateEnd, equipment: [], notes: [] });
+        const target = grouped.get(key);
+        for (const rawItem of (Array.isArray(rawPeriod.equipment) ? rawPeriod.equipment : [])) {
+            const item = typeof rawItem === 'string' ? { category: rawItem, details: '' } : rawItem;
+            if (!item || typeof item !== 'object') continue;
+            const category = String(item.category || '').trim().toLowerCase();
+            if (!['sound', 'led', 'light', 'stage'].includes(category)) continue;
+            const details = cleanString(item.details || item.name || '');
+            if (!target.equipment.some(x => x.category === category && x.details === details)) {
+                target.equipment.push({ category, details });
+            }
+        }
+        const note = cleanString(rawPeriod.note || '');
+        if (note && !target.notes.includes(note)) target.notes.push(note);
+    }
+    return [...grouped.values()]
+        .filter(item => item.equipment.length)
+        .map(({ notes, ...item }) => ({ ...item, ...(notes.length ? { note: notes.join('; ') } : {}) }))
+        .sort((a, b) => a.dateStart.localeCompare(b.dateStart));
+}
+
+function getEquipmentDetailForCategory(project, category) {
+    const fields = {
+        stage: ['stageDetails', 'stageSurface'],
+        sound: ['soundDetails', 'backline', 'soundRider'],
+        light: ['lightDetails', 'lightFixtures'],
+        led: ['ledDetails', 'ledContent', 'ledSuspension']
+    };
+    return (fields[category] || [])
+        .filter(field => project?.[field])
+        .map(field => `${field}: ${cleanString(project[field])}`)
+        .join('; ');
+}
+
+function setEquipmentDetailForCategory(project, category, value) {
+    const fields = {
+        stage: { primary: 'stageDetails', secondary: ['stageSurface'] },
+        sound: { primary: 'soundDetails', secondary: ['backline', 'soundRider'] },
+        light: { primary: 'lightDetails', secondary: ['lightFixtures'] },
+        led: { primary: 'ledDetails', secondary: ['ledContent', 'ledSuspension'] }
+    };
+    const config = fields[category];
+    if (!config) return;
+    project[config.primary] = value || null;
+    for (const field of config.secondary) project[field] = null;
+}
+
+function reconcileEarliestRentalPeriod(state, additionalPeriods) {
+    const project = state?.project;
+    if (!project || !Array.isArray(additionalPeriods) || !additionalPeriods.length) return additionalPeriods;
+
+    // Если основная дата ещё не была определена, первый по времени период
+    // становится основным. Остальные остаются дополнительными.
+    if (!project.dateStart) {
+        const earliestIndex = additionalPeriods.reduce((best, item, index) =>
+            String(item.dateStart).slice(0, 10) < String(additionalPeriods[best].dateStart).slice(0, 10) ? index : best, 0);
+        const earliest = additionalPeriods[earliestIndex];
+        project.dateStart = earliest.dateStart;
+        project.dateEnd = earliest.dateEnd;
+        project.equipment = [...new Set((earliest.equipment || []).map(x => x.category))];
+        for (const category of ['sound', 'led', 'light', 'stage']) {
+            const match = (earliest.equipment || []).find(x => x.category === category);
+            setEquipmentDetailForCategory(project, category, match ? (match.details || null) : null);
+        }
+        if (state.confirmationStatus) {
+            state.confirmationStatus.dateStart = 'confirmed';
+            state.confirmationStatus.dateEnd = 'confirmed';
+            state.confirmationStatus.equipment = 'confirmed';
+        }
+        if (state.deferredFields) {
+            delete state.deferredFields.dateStart;
+            delete state.deferredFields.dateEnd;
+            delete state.deferredFields.equipment;
+        }
+        project.readyDate = null;
+        project.readyDateTimeRange = null;
+        project.readyChoice = null;
+        if (state.confirmationStatus) state.confirmationStatus.readyDate = 'unknown';
+        if (state.deferredFields) delete state.deferredFields.readyDate;
+        return additionalPeriods.filter((_, index) => index !== earliestIndex);
+    }
+
+    const mainStart = String(project.dateStart).slice(0, 10);
+    const earliestIndex = additionalPeriods.reduce((best, item, index) =>
+        String(item.dateStart).slice(0, 10) < String(additionalPeriods[best].dateStart).slice(0, 10) ? index : best, 0);
+    const earliest = additionalPeriods[earliestIndex];
+    if (String(earliest.dateStart).slice(0, 10) >= mainStart) return additionalPeriods;
+
+    // Самый ранний период становится основным. Старый основной период
+    // переносится в additionalPeriods вместе с прежним составом оборудования.
+    const categoriesWithDetails = ['sound', 'led', 'light', 'stage'].filter(category => getEquipmentDetailForCategory(project, category));
+    const oldMainCategories = [...new Set([...(Array.isArray(project.equipment) ? project.equipment : []), ...categoriesWithDetails])]
+        .filter(category => ['sound', 'led', 'light', 'stage'].includes(category));
+    const oldMainEquipment = oldMainCategories
+        .map(category => ({ category, details: getEquipmentDetailForCategory(project, category) }));
+    const oldMain = {
+        dateStart: project.dateStart,
+        dateEnd: project.dateEnd || project.dateStart,
+        equipment: oldMainEquipment,
+        note: 'Ранее указанный основной период; перенесён после определения более ранней даты'
+    };
+
+    project.dateStart = earliest.dateStart;
+    project.dateEnd = earliest.dateEnd;
+    project.equipment = [...new Set(earliest.equipment.map(x => x.category))];
+    for (const category of ['sound', 'led', 'light', 'stage']) {
+        const match = earliest.equipment.find(x => x.category === category);
+        if (match) setEquipmentDetailForCategory(project, category, match.details || null);
+        else if (oldMainEquipment.some(x => x.category === category)) setEquipmentDetailForCategory(project, category, null);
+    }
+    // Готовность относится к основному периоду. После его автоматической смены
+    // старое значение нельзя переносить на новую дату.
+    project.readyDate = null;
+    project.readyDateTimeRange = null;
+    project.readyChoice = null;
+    if (state.confirmationStatus) state.confirmationStatus.readyDate = 'unknown';
+    if (state.deferredFields) delete state.deferredFields.readyDate;
+    return [...additionalPeriods.filter((_, index) => index !== earliestIndex), oldMain]
+        .filter(item => item.equipment && item.equipment.length)
+        .sort((a, b) => String(a.dateStart).localeCompare(String(b.dateStart)));
+}
+
 // ============================================================
 // NORMALIZE AI DATA
 // ============================================================
@@ -1283,14 +1447,10 @@ function normalizeExtractedData(
     // --------------------------------------------------------
 
     if (raw.client) {
-
-        if (raw.client.name !== undefined) {
-            data.client = {
-                name: cleanString(
-                    raw.client.name
-                )
-            };
-        }
+        const normalizedClient = {};
+        if (raw.client.name !== undefined) normalizedClient.name = cleanString(raw.client.name);
+        if (raw.client.company !== undefined) normalizedClient.company = cleanString(raw.client.company);
+        if (Object.keys(normalizedClient).length) data.client = normalizedClient;
     }
 
 
@@ -1329,9 +1489,9 @@ function normalizeExtractedData(
 
         if (isUnknown(p.guestCount)) {
             data.guestCount = 'unknown';
-        } else if (typeof p.guestCount === 'string' && /\d+\s*[–—-]\s*\d+/.test(p.guestCount)) {
+        } else if (typeof p.guestCount === 'string' && /\d+\s*(?:[–—-]|до|или)\s*\d+/i.test(p.guestCount)) {
             // Диапазон гостей нельзя сводить к одному числу при сохранении состояния.
-            data.guestCount = p.guestCount;
+            data.guestCount = String(p.guestCount).trim().replace(/\s*(?:до|или|[–—-])\s*/gi, '–');
         } else {
             const number =
                 normalizeNumber(
@@ -1355,6 +1515,9 @@ function normalizeExtractedData(
         if (normalizedDate) data[field] = normalizedDate;
     }
 
+
+    const normalizedAdditionalPeriods = normalizeAdditionalPeriods(p.additionalPeriods, sourceText);
+    if (normalizedAdditionalPeriods !== undefined) data.additionalPeriods = normalizedAdditionalPeriods;
 
     // --------------------------------------------------------
     // LOCATION
@@ -1401,16 +1564,12 @@ function normalizeExtractedData(
 
         if (isUnknown(p.floor)) {
             data.floor = 'unknown';
+        } else if (typeof p.floor === 'string' && /^\s*\d+\s*(?:[–—-]|до|или)\s*\d+\s*$/.test(p.floor)) {
+            // Этажи «2–3» — диапазон, не сводим его к первому числу.
+            data.floor = p.floor.trim().replace(/\s*(?:до|или|[–—-])\s*/gi, '–');
         } else {
-
-            const floor =
-                normalizeNumber(
-                    p.floor
-                );
-
-            if (floor !== null) {
-                data.floor = floor;
-            }
+            const floor = normalizeNumber(p.floor);
+            if (floor !== null) data.floor = floor;
         }
     }
 
@@ -1740,6 +1899,35 @@ function normalizeExtractedData(
 // История при этом остаётся.
 //
 
+function getEquipmentMentions(text) {
+    const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const rules = {
+        sound: /(?:звук(?:ов\w*)?|акустик\w*|микрофон\w*|звуков\w*)/i,
+        led: /(?:led|светодиодн\w*\s+экран\w*|экран\w*|видеостен\w*)/i,
+        light: /(?:светов\w*\s+оборудован\w*|светов\w*|свет(?!одиод)|прибор\w*\s+свет\w*|освещен\w*)/i,
+        stage: /(?:сцен\w*|подиум\w*|арка\s+из\s+ферм|ферм\w*|конструкц\w*)/i
+    };
+    const categoryAlternation = Object.values(rules).map(rule => rule.source).join('|');
+    const negativePatterns = [
+        new RegExp(`(?:^|[\\s,;])(?:без|убрать|уберите|исключить|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi'),
+        new RegExp(`(?:^|[\\s,;])не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)\\s+(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi'),
+        new RegExp(`(?:${categoryAlternation})[а-яё]*\\s+не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)(?=$|[\\s,;.!?])`, 'gi')
+    ];
+    let negativeText = source;
+    for (const pattern of negativePatterns) negativeText = negativeText.replace(pattern, ' ');
+
+    const mentioned = Object.entries(rules)
+        .filter(([, re]) => re.test(negativeText))
+        .map(([key]) => key);
+    const removed = Object.entries(rules)
+        .filter(([, re]) => re.test(source) && !re.test(negativeText))
+        .map(([key]) => key);
+
+    const replacement = /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\\s+все|только\s+(?:нужн|треб|звук|свет|экран|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
+    const explicitAdd = /(?:добав(?:ьте|ить)|еще\s+нужн|также\s+нужн|плюс\s+нужн)/i.test(source);
+    return { mentioned, removed, replacement, explicitAdd };
+}
+
 function mergeProjectData(
     state,
     extracted,
@@ -1778,12 +1966,11 @@ function mergeProjectData(
     };
 
     // Client
-    if (
-        extracted.client &&
-        extracted.client.name
-    ) {
-        state.client.name =
-            extracted.client.name;
+    if (extracted.client && extracted.client.name) {
+        state.client.name = extracted.client.name;
+    }
+    if (extracted.client && extracted.client.company) {
+        state.client.company = extracted.client.company;
     }
 
 
@@ -1842,6 +2029,10 @@ function mergeProjectData(
     // не называл дату. Например, ответ «6 или 7» на вопрос об этаже не должен
     // превращаться в даты начала/окончания мероприятия.
     const sourceHasExplicitDate = /(?:\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[./]\d{1,2}(?:[./](?:\d{2}|\d{4}))?\b|\b\d{1,2}\s*(?:январ[а-яё]*|феврал[а-яё]*|март[а-яё]*|апрел[а-яё]*|ма[йяею][а-яё]*|июн[а-яё]*|июл[а-яё]*|август[а-яё]*|сентябр[а-яё]*|октябр[а-яё]*|ноябр[а-яё]*|декабр[а-яё]*))/i.test(source);
+    const mainPeriodDateChanged = Boolean(
+        extracted.dateStart && hasDateOrDateTime(p.dateStart) &&
+        String(extracted.dateStart).slice(0, 10) !== String(p.dateStart).slice(0, 10)
+    );
 
     for (const field of fields) {
 
@@ -1904,29 +2095,21 @@ function mergeProjectData(
     // applyAction() передаёт полный актуальный
     // список и записывает его напрямую.
 
-    if (
-        Array.isArray(
-            extracted.equipment
-        )
-    ) {
-
-        const currentEquipment =
-            Array.isArray(p.equipment)
-                ? p.equipment
-                : [];
-
-
-        const newEquipment =
-            extracted.equipment;
-
-
-        p.equipment =
-            [
-                ...new Set([
-                    ...currentEquipment,
-                    ...newEquipment
-                ])
-            ];
+    const equipmentUpdate = getEquipmentMentions(source);
+    if (Array.isArray(extracted.equipment) || equipmentUpdate.removed.length || equipmentUpdate.replacement) {
+        const currentEquipment = Array.isArray(p.equipment) ? p.equipment : [];
+        const newEquipment = normalizeEquipment(Array.isArray(extracted.equipment) ? extracted.equipment : []);
+        const replaceEquipment = equipmentUpdate.replacement || (mainPeriodDateChanged && Array.isArray(extracted.equipment));
+        let nextEquipment = replaceEquipment
+            ? [...newEquipment]
+            : [...currentEquipment, ...newEquipment];
+        if (equipmentUpdate.removed.length) {
+            nextEquipment = nextEquipment.filter(item => !equipmentUpdate.removed.includes(item));
+        }
+        if (replaceEquipment && !newEquipment.length && equipmentUpdate.mentioned.length) {
+            nextEquipment = equipmentUpdate.mentioned.filter(item => !equipmentUpdate.removed.includes(item));
+        }
+        p.equipment = [...new Set(nextEquipment)].filter(item => ['sound', 'led', 'light', 'stage'].includes(item));
         const equipmentUncertain = hasUncertainty && /сцен|конструкц|звук|акустик|свет|экран|оборудован|ферм|подиум/i.test(source);
         state.confirmationStatus.equipment = equipmentUncertain ? 'tentative' : 'confirmed';
 
@@ -1944,9 +2127,39 @@ function mergeProjectData(
     if (hasStageDescription) {
         if (!Array.isArray(p.equipment)) p.equipment = [];
         if (!p.equipment.includes('stage')) p.equipment.push('stage');
-        state.confirmationStatus.equipment = state.confirmationStatus.stageDetails || 'confirmed';
+        if (!['confirmed', 'tentative', 'unknown'].includes(state.confirmationStatus.equipment)) state.confirmationStatus.equipment = 'confirmed';
         if (state.deferredFields) delete state.deferredFields.equipment;
     }
+
+    // Дополнительные периоды — полный нормализованный снимок из AI extraction.
+    // Не объединяем слепо со старым массивом: иначе исправленные сроки останутся дублями.
+    if (Array.isArray(extracted.additionalPeriods)) {
+        p.additionalPeriods = reconcileEarliestRentalPeriod(state, extracted.additionalPeriods);
+    }
+
+    // Если дата основного периода изменилась, технические детали категорий,
+    // которые больше не входят в основной комплект, нельзя оставлять в основных
+    // полях: иначе сводка покажет их как оборудование нового периода.
+    if (mainPeriodDateChanged && Array.isArray(extracted.equipment)) {
+        const mainCategories = new Set(Array.isArray(p.equipment) ? p.equipment : []);
+        const categoryFields = {
+            stage: ['stageDetails', 'stageSurface'],
+            sound: ['soundDetails', 'backline', 'soundRider'],
+            light: ['lightDetails', 'lightFixtures'],
+            led: ['ledDetails', 'ledContent', 'ledSuspension']
+        };
+        for (const [category, fieldsForCategory] of Object.entries(categoryFields)) {
+            if (mainCategories.has(category)) continue;
+            for (const field of fieldsForCategory) {
+                p[field] = null;
+                if (state.deferredFields) delete state.deferredFields[field];
+                if (state.confirmationStatus) delete state.confirmationStatus[field];
+            }
+        }
+    }
+
+    // Старые constructionRentalNotes оставляем только для совместимости с уже
+    // сохранёнными заявками. Новые сообщения больше не пополняют это поле.
 }
 
 
@@ -1981,6 +2194,7 @@ function cleanDependentFields(state) {
     ) {
         p.eventLevel = null;
         if (state.deferredFields) delete state.deferredFields.eventLevel;
+        if (state.confirmationStatus) delete state.confirmationStatus.eventLevel;
     }
 
 
@@ -1993,6 +2207,7 @@ function cleanDependentFields(state) {
     ) {
         p.guestCount = null;
         if (state.deferredFields) delete state.deferredFields.guestCount;
+        if (state.confirmationStatus) delete state.confirmationStatus.guestCount;
     }
 
 
@@ -2240,7 +2455,7 @@ function isConversationalMetaMessage(text) {
     return /^(?:ты на связи|вы на связи|точно всё спросил|точно все спросил|а такие мероприятия вы уже работали|позови менеджера|соедини с менеджером|хочу поговорить с менеджером|кто ты|что ты умеешь)(?=$|[\s!?.,])/i.test(value);
 }
 
-function preserveUnparsedAnswer(state, field, rawAnswer) {
+function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefined) {
     const answer = String(rawAnswer || '').trim();
     // Поле передаётся сюда как expectedField, то есть вопрос действительно
     // ожидал этот ответ. Не проверяем calculateMissing повторно: после частичного
@@ -2276,8 +2491,15 @@ function preserveUnparsedAnswer(state, field, rawAnswer) {
     // нормализованный результат исходной фразы клиента.
     if (state.project && state.project[field] !== null &&
         state.project[field] !== undefined && state.project[field] !== '') {
-        // Не затираем прежнее значение непонятным ответом, но и не теряем
-        // сам факт уточнения: менеджер увидит, что клиент поправлял это поле.
+        const currentValue = state.project[field];
+        const extractionUpdatedField = previousValue !== undefined && currentValue !== previousValue;
+        if (extractionUpdatedField) {
+            // Extraction уже записал новое значение текущего поля. Не превращаем
+            // успешный результат в deferred/tentative из-за fallback-механизма.
+            return true;
+        }
+        // Если значение существовало до сообщения и не изменилось, сохраняем
+        // прежнюю защиту: клиент мог пытаться исправить его, но extraction не понял.
         deferField(state, field, `Клиент уточнил: ${answer}. Нужно проверить и при необходимости обновить значение.`);
         state.confirmationStatus = state.confirmationStatus || {};
         state.confirmationStatus[field] = 'tentative';
@@ -3062,6 +3284,20 @@ const OPTIONAL_QUESTIONS = {
     contacts: 'И последнее, тоже необязательно: оставьте телефон и название компании, если хотите, чтобы менеджер мог связаться с вами не только в Telegram. Можно «пропустить».'
 };
 
+
+function getOptionalQuestion(state, step) {
+    if (step !== 'contacts') return OPTIONAL_QUESTIONS[step] || '';
+    const phone = String(state?.client?.contacts || '').trim();
+    const company = String(state?.client?.company || '').trim();
+    if (phone && !company) return `У меня сохранён ваш телефон: ${phone}. Название компании можете указать сейчас или пропустить.`;
+    if (company && !phone) return `У меня сохранено название компании: ${company}. Укажите телефон для связи или пропустите этот пункт.`;
+    if (phone || company) {
+        const saved = [company ? `компания: ${company}` : '', phone ? `телефон: ${phone}` : ''].filter(Boolean).join('; ');
+        return `У меня уже сохранены ваши контактные данные (${saved}). Они актуальны? Если нужно что-то изменить, напишите новые данные. Можно «пропустить».`;
+    }
+    return OPTIONAL_QUESTIONS.contacts;
+}
+
 function ensureOptional(state) {
     ensureStateExtras(state);
     return state.optional;
@@ -3578,8 +3814,8 @@ function getLastAssistantMessage(state) {
 const EDIT_BLOCKS = {
     dates: {
         label: 'Даты и время',
-        fields: 'dateStart, dateEnd, readyDate',
-        prompt: 'Напишите, что нужно изменить в датах и времени: начало, окончание или готовность оборудования.'
+        fields: 'dateStart, dateEnd, readyDate, additionalPeriods',
+        prompt: 'Напишите, что нужно изменить в основном периоде, готовности или дополнительных периодах аренды.'
     },
     venue: {
         label: 'Площадка',
@@ -3588,8 +3824,8 @@ const EDIT_BLOCKS = {
     },
     equipment: {
         label: 'Оборудование',
-        fields: 'equipment, stageDetails, stageSurface, soundDetails, soundRider, backline, lightDetails, lightFixtures, ledDetails, ledContent, ledSuspension',
-        prompt: 'Напишите, что нужно изменить по оборудованию: сцена, звук, свет, экраны.'
+        fields: 'equipment, stageDetails, stageSurface, soundDetails, soundRider, backline, lightDetails, lightFixtures, ledDetails, ledContent, ledSuspension, additionalPeriods',
+        prompt: 'Напишите, что нужно изменить по оборудованию основного периода или по оборудованию в дополнительных периодах аренды.'
     },
     service: {
         label: 'Персонал и монтаж',
@@ -3616,6 +3852,9 @@ async function extractClientData(
 
 Твоя задача — только определить, какую информацию о клиенте
 и проекте он сообщил в последнем сообщении.
+
+Если клиент назвал компанию, организацию или бренд, сохрани его только в client.company.
+Название мероприятия сохраняй отдельно в project.eventName. Не подменяй одно другим.
 
 Верни ТОЛЬКО JSON.
 
@@ -3685,8 +3924,27 @@ equipment:
 - stage
 - all
 
-Если поле в последнем сообщении НЕ было указано —
-НЕ включай его в JSON.
+ДОПОЛНИТЕЛЬНЫЕ ПЕРИОДЫ АРЕНДЫ — КРИТИЧЕСКИ ВАЖНО:
+- Основной период — тот, у которого самая ранняя дата начала. Он записывается в dateStart/dateEnd.
+- Если из-за нового/исправленного периода основной период меняется, верни equipment и технические поля именно для нового основного периода; прежний комплект перенеси в additionalPeriods только если клиент по-прежнему заказывает его на прежние даты.
+- equipment и технические поля основного project описывают оборудование, нужное в основном периоде.
+- Категории equipment и additionalPeriods ограничены основными направлениями MLK: sound, led, light, stage. Не добавляй туда отдельные приборы/компоненты из парка (например, дым-машины, генераторы эффектов, вентиляторы, коммутацию и т. п.).
+- Если клиент спрашивает о наличии или характеристиках отдельного компонента из парка, это само по себе не означает, что он хочет включить его в заявку. Не записывай такой вопрос в project.
+- Если клиент явно просит включить отдельный компонент в предложение, сохрани его название и пожелание в project.additionalInfo. Не создавай для него категорию equipment и не добавляй отдельные вопросы квалификации.
+- Если клиент только интересуется компонентом, ответь по данным портфолио/промпта; в project.additionalInfo ничего не добавляй.
+- Если клиент явно просит включить компонент в предложение, но одновременно сообщает основные категории оборудования, не смешивай компонент с equipment: основные категории остаются только sound, led, light, stage.
+- Если конкретное основное оборудование нужно только в отдельные даты/диапазоны (даже внутри основного периода), укажи его в project.additionalPeriods.
+- Если в другой период нужен весь комплект основного периода плюс дополнительное оборудование, перечисли в дополнительном периоде весь комплект.
+- Если оборудование требуется и в основном, и в дополнительном периоде, оно должно присутствовать в обоих наборах.
+- Для каждого дополнительного периода укажи dateStart, dateEnd и equipment — массив объектов {category, details}. category только sound, led, light или stage.
+- Если дополнительный период уже есть в currentProject и клиент его не меняет, сохрани его в полном массиве additionalPeriods без изменений.
+- Если клиент исправляет срок/состав конкретного дополнительного периода, верни обновлённый полный массив без устаревшей версии.
+- Не создавай дополнительный период только из-за того, что клиент повторил дату основного периода без отдельной привязки оборудования.
+- Не выдумывай время монтажа/демонтажа/готовности для дополнительных периодов. Сохраняй время только если клиент явно его назвал.
+- Если даты периодов пересекаются или оборудование нельзя однозначно привязать к периоду, не угадывай: сохрани явно известное и оставь неоднозначность в note.
+
+Если поле в последнем сообщении НЕ было указано — НЕ включай его в JSON.
+ИСКЛЮЧЕНИЕ: если клиент изменил дополнительный период, верни полный актуальный массив additionalPeriods с учётом currentProject; если дополнительных периодов больше нет, верни пустой массив []. Если дополнительных периодов не касались — поле можно не включать.
 
 Если клиент явно сказал, что не знает значение,
 можно использовать "unknown".
@@ -3758,7 +4016,8 @@ specialConditions — особые условия:
 
 {
   "client": {
-    "name": "..."
+    "name": "...",
+    "company": "..."
   },
   "project": {
     "eventType": "...",
@@ -3802,6 +4061,11 @@ specialConditions — особые условия:
     "specialConditions": "...",
     "budget": "...",
     "eventName": "...",
+    "additionalPeriods": [
+      { "dateStart": "YYYY-MM-DD", "dateEnd": "YYYY-MM-DD", "equipment": [
+        { "category": "led", "details": "Экран 10×3 м" }
+      ], "note": "" }
+    ],
 
     "clientRequest": "...",
     "additionalInfo": "..."
@@ -3838,18 +4102,23 @@ specialConditions — особые условия:
 - editBlock — если задан, клиент исправляет данные из этого блока
   (в editBlockFields перечислены его поля): записывай новые значения
   именно в эти поля и не трогай остальные.
-- Если сообщение клиента — вопрос или просьба, а не сообщение
-  с данными о проекте, верни пустой project: {}.
+- Если сообщение клиента содержит только вопрос/просьбу и не содержит
+  фактов о проекте, верни пустой project: {}.
+- Если вопрос или просьба сопровождаются конкретными сведениями о проекте,
+  извлеки все эти сведения. Не позволяй вопросительной форме сообщения
+  подавлять извлечение фактов.
 - Не записывай в поля текст вопроса клиента.
-- additionalInfo — только особые пожелания и условия клиента. Не пересказывай сюда сам запрос («нужна аренда арки и экрана»): он уже записан в других полях.
-- eventName — название мероприятия, компании, бренда или стенда, если клиент его назвал
-  (например «Комунарка»). Не записывай сюда тип мероприятия.
+- additionalInfo — только дополнительные пожелания и особые условия клиента. Не пересказывай сюда основной запрос, уже отражённый в полях заявки. Сюда также записывай отдельные компоненты из парка MLK (например, дым-машину), только если клиент явно попросил включить их в коммерческое предложение. Вопрос о наличии/характеристиках компонента без просьбы добавить его в предложение не записывай. Такие компоненты не являются отдельными категориями аренды и не входят в project.equipment или project.additionalPeriods. Сохраняй ранее указанные пожелания, если клиент их не отменял и не заменял.
+- eventName — только собственное название мероприятия/проекта, если клиент его явно назвал.
+  Название компании, организации или бренда записывай только в client.company. Не дублируй компанию в eventName.
 `;
 
 
     const context = {
         currentProject:
-            state.project,
+            (state.client?.company && state.project?.eventName === state.client.company)
+                ? { ...state.project, eventName: null }
+                : state.project,
 
         currentClient:
             state.client,
@@ -4135,7 +4404,7 @@ function buildControlledQuestion(
 
     if (!missing.length) {
         const optionalStep = getPendingOptionalStep(state);
-        return optionalStep ? OPTIONAL_QUESTIONS[optionalStep] : null;
+        return optionalStep ? getOptionalQuestion(state, optionalStep) : null;
     }
 
 
@@ -4742,11 +5011,13 @@ function buildManagerSummary(
         state.project;
 
     const lines = [];
-
+    const hasUnconfirmedValues = Object.values(state.confirmationStatus || {})
+        .some(status => status === 'tentative' || status === 'unknown');
+    const hasDeferredValues = Object.keys(state.deferredFields || {}).length > 0;
 
     lines.push(
-        Object.keys(state.deferredFields || {}).length
-            ? 'ЗАЯВКА MLK — ЕСТЬ ПУНКТЫ ДЛЯ УТОЧНЕНИЯ'
+        hasDeferredValues || hasUnconfirmedValues
+            ? 'ЗАЯВКА MLK — ЕСТЬ ПРЕДВАРИТЕЛЬНЫЕ ДАННЫЕ ИЛИ ПУНКТЫ ДЛЯ УТОЧНЕНИЯ'
             : 'ЗАЯВКА MLK — ГОТОВА К ПОДГОТОВКЕ КП'
     );
     lines.push(`Номер заявки: ${state.applicationCode || 'не присвоен'}`);
@@ -4787,12 +5058,8 @@ function buildManagerSummary(
     // CLIENT
     // --------------------------------------------------------
 
-    lines.push(
-        `Клиент: ${
-            state.client.name ||
-            'Не указано'
-        }`
-    );
+    lines.push(`Клиент: ${state.client.name || 'Не указано'}`);
+    if (state.client.company) lines.push(`Компания: ${state.client.company}`);
 
     lines.push('');
 
@@ -4809,8 +5076,8 @@ function buildManagerSummary(
         `Формат: ${formatEventForSummary(p)}`
     );
 
-    if (p.eventName) {
-        lines.push(`Название / компания: ${displayProjectValue(p.eventName)}`);
+    if (p.eventName && p.eventName !== state.client.company) {
+        lines.push(`Название мероприятия: ${displayProjectValue(p.eventName)}`);
     }
 
 
@@ -5027,6 +5294,22 @@ function buildManagerSummary(
                 )
             }`
         );
+    }
+
+    if (Array.isArray(p.additionalPeriods) && p.additionalPeriods.length) {
+        lines.push('ДОПОЛНИТЕЛЬНЫЕ ПЕРИОДЫ АРЕНДЫ:');
+        for (const period of p.additionalPeriods) {
+            lines.push(`• ${period.dateStart}${period.dateEnd && period.dateEnd.slice(0, 10) !== period.dateStart.slice(0, 10) ? ` — ${period.dateEnd}` : ''}`);
+            for (const item of (period.equipment || [])) {
+                const label = EQUIPMENT[item.category]?.label || item.category;
+                lines.push(`  — ${label}${item.details ? `: ${item.details}` : ''}`);
+            }
+            if (period.note) lines.push(`  Примечание: ${period.note}`);
+        }
+    }
+    if (Array.isArray(p.constructionRentalNotes) && p.constructionRentalNotes.length) {
+        lines.push('Старые заметки по конструкциям (требуют проверки):');
+        for (const item of p.constructionRentalNotes) lines.push(`• ${item.itemText}`);
     }
 
 
@@ -5329,8 +5612,8 @@ function buildClientSummary(
         `• Формат: ${formatEventForSummary(p)}`
     );
 
-    if (p.eventName) {
-        lines.push(`• Название / компания: ${displayProjectValue(p.eventName)}`);
+    if (p.eventName && p.eventName !== state.client.company) {
+        lines.push(`• Название мероприятия: ${displayProjectValue(p.eventName)}`);
     }
 
 
@@ -5494,6 +5777,19 @@ function buildClientSummary(
                 )
             }`
         );
+    }
+    if (Array.isArray(p.additionalPeriods) && p.additionalPeriods.length) {
+        lines.push('• Дополнительные периоды аренды:');
+        for (const period of p.additionalPeriods) {
+            lines.push(`  — ${period.dateStart}${period.dateEnd && period.dateEnd.slice(0, 10) !== period.dateStart.slice(0, 10) ? ` — ${period.dateEnd}` : ''}`);
+            for (const item of (period.equipment || [])) {
+                const label = EQUIPMENT[item.category]?.label || item.category;
+                lines.push(`    • ${label}${item.details ? `: ${item.details}` : ''}`);
+            }
+        }
+    }
+    if (Array.isArray(p.constructionRentalNotes) && p.constructionRentalNotes.length) {
+        lines.push('• Ранее сохранённые заметки по конструкциям требуют проверки.');
     }
 
 
@@ -6209,8 +6505,8 @@ async function processStart(
     // При перезапуске очищаем проектные поля, но сохраняем имя и контакты.
     const savedClientName =
         clientName || existing.client?.name || '';
-    const savedClientContacts =
-        existing.client?.contacts || '';
+    const savedClientContacts = existing.client?.contacts || '';
+    const clientCompany = existing.client?.company || '';
 
     const state =
         resetSalesClient(
@@ -6220,6 +6516,7 @@ async function processStart(
 
     state.client.name = savedClientName;
     state.client.contacts = savedClientContacts;
+    state.client.company = clientCompany;
 
     // Новая заявка получает чистые проектные поля, но история общения
     // с клиентом сохраняется и остаётся доступной Дмитрию и менеджеру.
@@ -7303,6 +7600,30 @@ function hasApplicationProgress(state) {
 function applyOptionalAnswer(state, step, text) {
     const optional = ensureOptional(state);
     const value = String(text || '').trim();
+    if (step === 'contacts' && (state.client?.contacts || state.client?.company)) {
+        if (/^(?:у\s+тебя|у\s+вас|ты|вы).{0,80}(?:есть|сохранен|сохранён).{0,40}(?:телефон|номер)|(?:мой|наш)\s+(?:телефон|номер).{0,30}(?:есть|сохранен|сохранён)/i.test(value)) {
+            return 'saved_contact_info';
+        }
+        if (/^(?:да|верно|актуальн[аоы]?|всё верно|все верно|правильно|подтверждаю)[.!\s]*$/i.test(value)) {
+            if (state.client.contacts && state.client.company) {
+                optional[step] = 'done';
+                return 'done';
+            }
+            return 'confirmed_partial';
+        }
+        if (/^(?:нет|не актуальн[аоы]?|изменил[оа]?сь|другой номер)\b/i.test(value)) {
+            const replacement = value.replace(/^(?:нет|не актуальн[аоы]?|изменил[оа]?сь|другой номер)[,.:;\s-]*/i, '').trim();
+            if (replacement && /\d/.test(replacement)) {
+                state.client.contacts = replacement;
+                optional[step] = 'pending';
+                return 'done';
+            }
+            state.client.contacts = '';
+            state.client.company = '';
+            optional[step] = null;
+            return 'need_new_contact';
+        }
+    }
     const skip = value.length <= 30 &&
         /^(?:нет|ничего|пропусти[а-яё]*|пропуск|пока\s+нет|не\s+знаю|не\s+хочу|не\s+надо|не\s+нужно|позже|потом|без\s+[а-яё]+|-)(?:[\s,.!]|$)/i.test(value);
 
@@ -7324,6 +7645,10 @@ function applyOptionalAnswer(state, step, text) {
             : value;
     } else if (step === 'contacts') {
         state.client.contacts = value;
+        const company = extractEventNameFromText(value);
+        if (company) {
+            state.client.company = company;
+        }
     }
 
     optional[step] = 'done';
@@ -7419,6 +7744,40 @@ async function handleControlAction(state, normalized, initialGreeting) {
 
 
 // ============================================================
+// VALIDATE QUICK REPLY AGAINST CURRENT SALES STEP
+// ============================================================
+// Telegram inline keyboards can remain visible in a client's chat history.
+// A callback from an old keyboard must not overwrite a newer answer.
+// This guard applies only to qualification quick replies; explicit edit flows
+// and control actions keep their existing behavior.
+function getExpectedActionForQuickReplyTag(tag) {
+    const map = {
+        ask_format: 'ask_format',
+        ask_level: 'ask_level',
+        ask_personnel: 'ask_personnel',
+        ask_place: 'ask_place',
+        ask_lift: 'ask_lift',
+        ask_equipment: 'ask_equipment',
+        ask_sound_rider: 'ask_sound_rider',
+        ask_light_fixtures: 'ask_light_fixtures',
+        ask_mount: 'ask_mount',
+        ask_demount: 'ask_demount',
+        ask_days: 'ask_days',
+        ask_ready_choice: 'ask_ready_choice'
+    };
+    return map[tag] || null;
+}
+
+function isStaleQualificationAction(state, message) {
+    if (!message || message.type !== 'action') return false;
+    if (state?.confirmation?.status === 'editing' || state?.stage === 'editing') return false;
+    const expectedTag = getExpectedActionForQuickReplyTag(message.tag);
+    if (!expectedTag) return false;
+    const currentAction = calculateMissing(state)[0]?.action || null;
+    return currentAction !== expectedTag;
+}
+
+// ============================================================
 // PROCESS SALES MESSAGE
 // ============================================================
 
@@ -7480,6 +7839,19 @@ async function processSalesMessageInner(
             clientName,
             { force: true }
         );
+    }
+
+    if (isStaleQualificationAction(state, normalized)) {
+        const currentQuestion = buildControlledQuestion(state);
+        const staleText = currentQuestion
+            ? `Эти кнопки уже неактуальны.
+
+${currentQuestion}`
+            : 'Эти кнопки уже неактуальны. Пожалуйста, продолжите с актуального вопроса.';
+        addHistory(state, 'assistant', staleText);
+        state.updatedAt = new Date().toISOString();
+        await persistSalesState(state);
+        return prepareResult(state, staleText, 'clarification');
     }
 
     try {
@@ -7555,7 +7927,7 @@ async function processSalesMessageInner(
                     pendingOptional;
 
                 text =
-                    `${fileText}\n\n${OPTIONAL_QUESTIONS[pendingOptional]}`;
+                    `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
             }
 
             addHistory(
@@ -7996,7 +8368,7 @@ addHistory(
             looksLikeClientQuestion(userText);
 
         const skipExtraction =
-            ['greeting', 'manager_request', 'out_of_scope'].includes(intent);
+            intent === 'out_of_scope' || (intent === 'greeting' && isGreetingOnlyMessage(userText));
 
 
         // --------------------------------------------------------
@@ -8010,7 +8382,9 @@ addHistory(
             !isAction &&
             pendingOptional &&
             state.optional.asked === pendingOptional &&
-            (['qualification', 'other'].includes(intent) || (intent === 'manager_request' && pendingOptional === 'extra'))
+            (['qualification', 'other'].includes(intent) ||
+                (intent === 'manager_request' && pendingOptional === 'extra') ||
+                (intent === 'question' && pendingOptional === 'contacts' && /(?:телефон|номер|у тебя|у вас|сохранен|сохранён)/i.test(userText)))
         ) {
 
             const outcome =
@@ -8025,8 +8399,14 @@ addHistory(
                 silentAck = true;
             } else {
                 deterministicAssistantText = outcome === 'invalid'
-                    ? 'Похоже, номер указан не полностью. Напишите его целиком или «пропустить».'
-                    : 'Записал.';
+                    ? 'Похоже, номер указан не полностью. Напишите его целиком или «пропустить». '
+                    : outcome === 'need_new_contact'
+                        ? 'Хорошо, укажите актуальный телефон и, если нужно, название компании.'
+                        : outcome === 'saved_contact_info'
+                            ? `Да, у меня сохранён ваш телефон: ${state.client.contacts || 'не указан'}.`
+                            : outcome === 'confirmed_partial'
+                                ? 'Хорошо, эти данные оставлю. Уточним недостающий контакт.'
+                                : 'Записал.';
                 fixedAck = true;
             }
 
@@ -8067,6 +8447,7 @@ addHistory(
                 dateEnd: state.project.dateEnd,
                 readyDate: state.project.readyDate
             };
+            const expectedValueBefore = expectedField ? state.project[expectedField] : undefined;
 
             try {
 
@@ -8117,7 +8498,7 @@ addHistory(
                 // по постороннему ответу вроде «вы сами решите».
                 // Сохраняем эти поля из дополнительной фразы только при явном указании
                 // соответствующего условия или времени.
-                const explicitMountCondition = /(?:монтаж|монтировать|монтировк|установк).{0,70}(?:ночью|ночн\w*|рано утром|в любое время|любое время|по согласован\w*|после \d|до \d|с \d|\b\d{1,2}[:.]\d{2}\b)|(?:ночью|рано утром|в любое время|по согласован\w*).{0,70}(?:монтаж|монтировать|установк)/i.test(userText);
+                const explicitMountCondition = /(?:монтаж|монтировать|монтировк|установк).{0,70}(?:ночью|ночн\w*|утром|с утра|рано утром|в любое время|любое время|по согласован\w*|после \d|до \d|с \d|\b\d{1,2}[:.]\d{2}\b)|(?:ночью|утром|с утра|рано утром|в любое время|по согласован\w*).{0,70}(?:монтаж|монтировать|установк)/i.test(userText);
                 const explicitDemountCondition = /(?:демонтаж|демонтировать|сняти\w*).{0,70}(?:ночью|ночн\w*|рано утром|в любое время|любое время|по согласован\w*|после \d|до \d|с \d|\b\d{1,2}[:.]\d{2}\b)|(?:ночью|рано утром|в любое время|по согласован\w*).{0,70}(?:демонтаж|демонтировать|сняти\w*)/i.test(userText);
 
                 // Модель иногда ставит «00:00» там, где клиент назвал только дату:
@@ -8471,7 +8852,7 @@ addHistory(
                     const endDate = parseIsoDateTime(state.project.dateEnd);
                     if (startDate && endDate && endDate < startDate) deferField(state, 'dateConflict', userText);
                 } else if (!suppressControlledQuestion && !endDateCorrectionRequest && !isQuestionIntent && !skipPreserve) {
-                    preserveUnparsedAnswer(state, expectedField, userText);
+                    preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
 
             } catch (error) {
@@ -8485,7 +8866,7 @@ addHistory(
 
                 // Даже при ошибке DeepSeek не возвращаем клиенту тот же вопрос.
                 if (!suppressControlledQuestion && !isQuestionIntent && !skipPreserve) {
-                    preserveUnparsedAnswer(state, expectedField, userText);
+                    preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
             }
 
@@ -8560,9 +8941,9 @@ addHistory(
             }
 
             // Название мероприятия или компании («Стенд фирмы Комунарка»).
-            if (!state.project.eventName && !isQuestionIntent && userText.length <= 600) {
+            if (!isQuestionIntent && userText.length <= 600) {
                 const name = extractEventNameFromText(userText);
-                if (name) state.project.eventName = name;
+                if (name) state.client.company = name;
             }
 
             // Клиент назвал формат своими словами («Мюзикл»): запоминаем его слово вместе с категорией.
@@ -8634,19 +9015,11 @@ addHistory(
                 'Понял. Менеджер видит наш диалог и сможет подключиться к нему.';
 
 
-            addHistory(
-                state,
-                'assistant',
-                text
-            );
+            addHistory(state, 'assistant', text);
+            state.updatedAt = new Date().toISOString();
+            await persistSalesState(state);
 
-
-            const result =
-                prepareResult(
-                    state,
-                    text,
-                    intent
-                );
+            const result = prepareResult(state, text, intent);
 
             // Передача менеджеру — завершённый ответ.
             // Не показываем кнопки квалификации из текущего незавершённого шага.
@@ -8941,11 +9314,28 @@ function runInClientQueue(clientId, task) {
 }
 
 function processSalesMessage(clientId, message) {
-    return runInClientQueue(clientId, () => processSalesMessageInner(clientId, message));
+    return runInClientQueue(clientId, async () => {
+        const result = await processSalesMessageInner(clientId, message);
+        const state = salesStates.get(String(clientId || ''));
+        if (state?.persistenceStatus === 'failed' && result && typeof result === 'object') {
+            const warning = 'Внимание: не удалось сохранить изменения заявки в базе данных. Я продолжу диалог, но перед дальнейшей работой менеджеру потребуется проверить сохранность последних данных.';
+            result.text = [String(result.text || '').trim(), warning].filter(Boolean).join('\n\n');
+            result.persistenceStatus = 'failed';
+        }
+        return result;
+    });
 }
 
 function processStartQueued(clientId, clientName = '', options = {}) {
-    return runInClientQueue(clientId, () => processStart(clientId, clientName, options));
+    return runInClientQueue(clientId, async () => {
+        const result = await processStart(clientId, clientName, options);
+        const state = salesStates.get(String(clientId || ''));
+        if (state?.persistenceStatus === 'failed' && result && typeof result === 'object') {
+            result.text = [String(result.text || '').trim(), 'Внимание: не удалось сохранить состояние заявки в базе данных. Диалог можно продолжить, но менеджеру потребуется проверить сохранность данных.'].filter(Boolean).join('\n\n');
+            result.persistenceStatus = 'failed';
+        }
+        return result;
+    });
 }
 
 // Закрывает текущую заявку, не удаляя историю переписки из client_messages.
@@ -8957,6 +9347,7 @@ async function finishSalesApplicationInner(clientId) {
 
     const clientName = existing.client?.name || '';
     const clientContacts = existing.client?.contacts || '';
+    const clientCompany = existing.client?.company || '';
     const closedApplicationCode = existing.applicationCode || '';
 
     // Перед сбросом гарантируем, что последняя оперативная история
@@ -8966,6 +9357,7 @@ async function finishSalesApplicationInner(clientId) {
     const state = resetSalesClient(clientId, clientName);
     state.client.name = clientName;
     state.client.contacts = clientContacts;
+    state.client.company = clientCompany;
     state.history = [];
     state.updatedAt = new Date().toISOString();
 
@@ -9003,7 +9395,13 @@ function processBusinessMessage(clientId, message = {}) {
         // который обрабатывается внутри processSalesMessageInner.
 
         // Новый клиент или обычное продолжение диалога.
-        return await processSalesMessageInner(clientId, message);
+        const result = await processSalesMessageInner(clientId, message);
+        const latestState = salesStates.get(String(clientId || ''));
+        if (latestState?.persistenceStatus === 'failed' && result && typeof result === 'object') {
+            result.text = [String(result.text || '').trim(), 'Внимание: не удалось сохранить изменения заявки в базе данных. Диалог можно продолжить, но менеджеру потребуется проверить сохранность данных.'].filter(Boolean).join('\n\n');
+            result.persistenceStatus = 'failed';
+        }
+        return result;
     });
 }
 

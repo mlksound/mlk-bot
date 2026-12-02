@@ -121,6 +121,17 @@ async function initStorage() {
                     ON client_messages (client_id, timestamp)
                 `);
 
+                // Durable Telegram update journal. Prevents the same update_id
+                // from being applied twice after retries or process restarts.
+                await db.execute(`
+                    CREATE TABLE IF NOT EXISTS telegram_processed_updates (
+                        update_id TEXT PRIMARY KEY,
+                        status TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        error_text TEXT
+                    )
+                `);
+
             })();
     }
 
@@ -528,6 +539,59 @@ async function loadClientModes() {
 
 
 // ============================================================
+// TELEGRAM UPDATE IDEMPOTENCY
+// ============================================================
+
+async function claimTelegramUpdate(updateId) {
+    await initStorage();
+    const db = getTursoClient();
+    const id = String(updateId);
+    const now = new Date().toISOString();
+    const inserted = await db.execute({
+        sql: `INSERT OR IGNORE INTO telegram_processed_updates (update_id, status, updated_at, error_text) VALUES (?, 'processing', ?, NULL)`,
+        args: [id, now]
+    });
+    if (Number(inserted?.rowsAffected || 0) > 0) return true;
+
+    // Failed updates and abandoned processing leases older than 10 minutes
+    // may be retried. A currently running update remains claimed.
+    const staleBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const reclaimed = await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'processing', updated_at = ?, error_text = NULL WHERE update_id = ? AND (status = 'failed' OR (status = 'processing' AND updated_at < ?))`,
+        args: [now, id, staleBefore]
+    });
+    if (Number(reclaimed?.rowsAffected || 0) > 0) return true;
+
+    const current = await db.execute({
+        sql: `SELECT status FROM telegram_processed_updates WHERE update_id = ? LIMIT 1`,
+        args: [id]
+    });
+    const status = String(current?.rows?.[0]?.status || '');
+    return status === 'processed' ? false : null;
+
+}
+
+async function markTelegramUpdateProcessed(updateId) {
+    await initStorage();
+    const db = getTursoClient();
+    await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'processed', updated_at = ?, error_text = NULL WHERE update_id = ?`,
+        args: [new Date().toISOString(), String(updateId)]
+    });
+    return true;
+}
+
+async function markTelegramUpdateFailed(updateId, errorText = '') {
+    await initStorage();
+    const db = getTursoClient();
+    await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'failed', updated_at = ?, error_text = ? WHERE update_id = ?`,
+        args: [new Date().toISOString(), String(errorText).slice(0, 1000), String(updateId)]
+    });
+    return true;
+}
+
+// ============================================================
 // CONNECTION TEST
 // ============================================================
 
@@ -586,6 +650,10 @@ module.exports = {
 
     loadClientModes,
     saveClientMode,
+
+    claimTelegramUpdate,
+    markTelegramUpdateProcessed,
+    markTelegramUpdateFailed,
 
     testTursoConnection
 
