@@ -850,6 +850,124 @@ function parseRussianDateMentions(text) {
     }).filter(Boolean);
 }
 
+
+// Определяет даты именно мероприятия, не путая их с монтажом,
+// готовностью оборудования и демонтажом. Это важно, когда клиент
+// перечисляет несколько разных дат в одном сообщении.
+function extractExplicitEventDates(text) {
+    const value = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const mentions = parseRussianDateMentions(value);
+    if (!mentions.length) return null;
+
+    const eventWords = /(?:мероприят\w*|корпоратив\w*|конференц\w*|концерт\w*|выставк\w*|фестивал\w*|форум\w*|презентац\w*|свадьб\w*|турнир\w*|матч\w*|событи\w*)/i;
+    const mountWords = /(?:монтаж\w*|монтир\w*|установк\w*|сборк\w*)/i;
+    const demountWords = /(?:демонтаж\w*|демонтир\w*|разборк\w*|сняти\w*)/i;
+    const readyWords = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|готов\w*.{0,35}оборудован\w*)/i;
+
+    const sentenceBounds = (index) => {
+        const left = Math.max(
+            value.lastIndexOf('.', index - 1),
+            value.lastIndexOf('!', index - 1),
+            value.lastIndexOf('?', index - 1),
+            value.lastIndexOf(';', index - 1),
+            value.lastIndexOf('\n', index - 1)
+        ) + 1;
+        const ends = ['.', '!', '?', ';', '\n']
+            .map(ch => value.indexOf(ch, index))
+            .filter(pos => pos !== -1);
+        return { left, right: ends.length ? Math.min(...ends) : value.length };
+    };
+
+    const eventDates = [];
+    const otherProcessDates = [];
+    for (const mention of mentions) {
+        const bounds = sentenceBounds(mention.index);
+        const before = value.slice(bounds.left, mention.index);
+        const after = value.slice(mention.index, bounds.right);
+        const roleMatches = [
+            { role: 'event', index: Math.max(before.search(eventWords) === -1 ? -1 : before.search(eventWords), -1) },
+            { role: 'mount', index: Math.max(before.search(mountWords) === -1 ? -1 : before.search(mountWords), -1) },
+            { role: 'demount', index: Math.max(before.search(demountWords) === -1 ? -1 : before.search(demountWords), -1) },
+            { role: 'ready', index: Math.max(before.search(readyWords) === -1 ? -1 : before.search(readyWords), -1) }
+        ].filter(item => item.index >= 0).sort((a, b) => b.index - a.index);
+
+        const role = roleMatches[0]?.role || null;
+        if (role === 'event') {
+            eventDates.push(mention.date.slice(0, 10));
+        } else if (role === 'mount' || role === 'demount' || role === 'ready') {
+            otherProcessDates.push(mention.date.slice(0, 10));
+        } else if (!role && eventWords.test(after)) {
+            // Поддержка порядка «15 сентября — корпоративное мероприятие».
+            eventDates.push(mention.date.slice(0, 10));
+        }
+    }
+
+    // Явный диапазон дат, относящийся к мероприятию.
+    const eventSentences = value.split(/[.!?;\n]+/).filter(sentence => eventWords.test(sentence));
+    for (const sentence of eventSentences) {
+        const range = parseRussianDateRange(sentence);
+        if (range) {
+            return {
+                start: range.start,
+                end: range.end,
+                multiDay: range.start !== range.end
+            };
+        }
+    }
+
+    const unique = [...new Set(eventDates)];
+    if (!unique.length) return null;
+    unique.sort();
+    return {
+        start: unique[0],
+        end: unique.length > 1 ? unique[unique.length - 1] : unique[0],
+        multiDay: unique.length > 1,
+        otherProcessDates: [...new Set(otherProcessDates)]
+    };
+}
+
+function applyExplicitEventDates(state, text) {
+    const dates = extractExplicitEventDates(text);
+    if (!dates) return false;
+
+    const p = state.project;
+    const keepTime = (current, date) => {
+        const time = String(current || '').match(/\\s+(\\d{1,2}:\\d{2})$/)?.[1] || '';
+        return `${date}${time ? ` ${time}` : ''}`;
+    };
+
+    // Явная дата мероприятия из сообщения клиента приоритетнее ошибочного
+    // распределения дат моделью по порядку упоминания.
+    p.dateStart = keepTime(p.dateStart, dates.start);
+
+    if (dates.multiDay) {
+        p.dateEnd = keepTime(p.dateEnd, dates.end);
+        p.multiDay = true;
+    } else {
+        const currentEndDate = String(p.dateEnd || '').slice(0, 10);
+        const currentEndBelongsToOtherProcess = (dates.otherProcessDates || []).includes(currentEndDate);
+        const shouldSetSameDayEnd = p.multiDay !== true ||
+            !currentEndDate ||
+            currentEndDate === dates.start ||
+            currentEndBelongsToOtherProcess;
+
+        if (shouldSetSameDayEnd) {
+            p.dateEnd = keepTime(p.dateEnd, dates.start);
+            p.multiDay = false;
+        }
+    }
+
+    state.confirmationStatus = state.confirmationStatus || {};
+    state.confirmationStatus.dateStart = 'confirmed';
+    if (p.dateEnd) state.confirmationStatus.dateEnd = 'confirmed';
+    if (state.deferredFields) {
+        delete state.deferredFields.dateStart;
+        delete state.deferredFields.dateEnd;
+        delete state.deferredFields.dateConflict;
+    }
+    return true;
+}
+
 function applyDirectContextualAnswers(state, text, expectedField = null) {
     const value = String(text || '').trim();
     const lower = value.toLowerCase().replace(/ё/g, 'е');
@@ -995,6 +1113,9 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
             delete state.deferredFields.dateEnd;
         }
     }
+
+    // Если клиент явно назвал дату мероприятия, она важнее порядка остальных дат.
+    applyExplicitEventDates(state, text);
 
     // Сохраняем монтаж за день до события и демонтаж после окончания,
     // даже если клиент сообщил это в первом длинном сообщении.
@@ -4083,6 +4204,12 @@ specialConditions — особые условия:
 - Не извлекай информацию из старой истории, если её нет
   в последнем сообщении.
 - Не меняй значения только потому, что они кажутся логичными.
+- Различай даты мероприятия, монтажа, готовности оборудования и демонтажа. Дата монтажа никогда не является датой окончания мероприятия; дата демонтажа никогда не является датой окончания мероприятия.
+- dateStart/dateEnd описывают только само мероприятие или репетицию. Не заполняй их первой и второй датами из сообщения по порядку упоминания, если рядом с датами указаны разные процессы.
+- Если клиент явно назвал одну дату мероприятия, а остальные даты относятся к монтажу, готовности или демонтажу, используй эту одну дату и для dateStart, и для dateEnd, пока клиент не сообщил, что мероприятие длится несколько дней.
+- Если клиент явно назвал диапазон дат самого мероприятия («с 15 по 16 сентября»), используй его как dateStart/dateEnd. Не включай в диапазон даты монтажа и демонтажа.
+- Если время начала и окончания мероприятия указано отдельно, без повторения даты, привязывай оба времени к уже установленной дате мероприятия, если клиент не указал другую дату.
+- Если клиент исправляет дату мероприятия, обновляй dateStart/dateEnd и сохраняй ранее сообщённые даты монтажа, готовности и демонтажа без переноса между полями.
 - Если клиент сообщил дату и время, сохраняй и дату, и время.
 - Не отбрасывай время.
 - Используй формат YYYY-MM-DD HH:mm, если дата и время однозначно понятны.
@@ -8850,7 +8977,11 @@ addHistory(
                 if (expectedField === 'dateConflict') {
                     const startDate = parseIsoDateTime(state.project.dateStart);
                     const endDate = parseIsoDateTime(state.project.dateEnd);
-                    if (startDate && endDate && endDate < startDate) deferField(state, 'dateConflict', userText);
+                    if (startDate && endDate && endDate < startDate) {
+                        deferField(state, 'dateConflict', userText);
+                    } else if (state.deferredFields) {
+                        delete state.deferredFields.dateConflict;
+                    }
                 } else if (!suppressControlledQuestion && !endDateCorrectionRequest && !isQuestionIntent && !skipPreserve) {
                     preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
