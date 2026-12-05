@@ -57,6 +57,7 @@ const {
     loadClientModes,
     saveClientMode,
     claimTelegramUpdate,
+    renewTelegramUpdateClaim,
     markTelegramUpdateProcessed,
     markTelegramUpdateFailed
 } = require('./storage.js');
@@ -1274,7 +1275,7 @@ async function processTelegramBusinessMessage(message) {
         const client = getClient(clientId);
 
         if (client.mode !== 'MANAGER') {
-            setClientMode(clientId, 'MANAGER');
+            await setClientMode(clientId, 'MANAGER');
             log(`👤 Business owner took over conversation: ${clientId}`);
 
             try {
@@ -2679,33 +2680,27 @@ function getClient(clientId) {
     return client;
 }
 
-function setClientMode(
+async function setClientMode(
     clientId,
     mode
 ) {
 
-    const client =
-        getClient(clientId);
+    const client = getClient(clientId);
+    const previousMode = client.mode === 'MANAGER' ? 'MANAGER' : 'AI';
+    const normalizedMode = mode === 'MANAGER' ? 'MANAGER' : 'AI';
 
-    const normalizedMode =
-        mode === 'MANAGER'
-            ? 'MANAGER'
-            : 'AI';
-
-    // Сначала обновляем память синхронно, чтобы текущий обработчик
-    // немедленно увидел новый режим, затем сохраняем его в Turso.
+    // Сначала меняем RAM синхронно, затем обязательно дожидаемся Turso.
+    // Если запись не удалась, откатываем RAM и передаём ошибку вызывающему коду.
     client.mode = normalizedMode;
 
-    saveClientMode(clientId, normalizedMode)
-        .catch(e => {
-            error(
-                '❌ Failed to persist client mode:',
-                String(clientId),
-                e.message
-            );
-        });
-
-    return client;
+    try {
+        await saveClientMode(clientId, normalizedMode);
+        return client;
+    } catch (e) {
+        client.mode = previousMode;
+        error('❌ Failed to persist client mode:', String(clientId), e.message);
+        throw e;
+    }
 }
 
 async function restoreClientModes() {
@@ -3843,7 +3838,7 @@ async function processTelegramClientMessage(
                 fileName:
                     telegramFiles[0].name,
 
-                fileText:
+                fileCaption:
                     text || '',
 
                 clientName:
@@ -3941,7 +3936,7 @@ async function processTelegramClientMessage(
             e.message
         );
 
-        setClientMode(
+        await setClientMode(
             clientId,
             'MANAGER'
         );
@@ -4048,7 +4043,7 @@ async function processTelegramAdminMessage(
 
         if (clientId) {
 
-            setClientMode(
+            await setClientMode(
                 clientId,
                 'AI'
             );
@@ -4069,7 +4064,7 @@ async function processTelegramAdminMessage(
 
         if (clientId) {
 
-            setClientMode(
+            await setClientMode(
                 clientId,
                 'MANAGER'
             );
@@ -4100,7 +4095,7 @@ async function processTelegramAdminMessage(
         return;
     }
 
-    setClientMode(
+    await setClientMode(
         clientId,
         'MANAGER'
     );
@@ -5071,7 +5066,7 @@ async function processTelegramCallback(
 
     if (action === 'manager') {
 
-        setClientMode(
+        await setClientMode(
             clientId,
             'MANAGER'
         );
@@ -5093,7 +5088,7 @@ async function processTelegramCallback(
 
     } else if (action === 'ai') {
 
-        setClientMode(
+        await setClientMode(
             clientId,
             'AI'
         );
@@ -5123,10 +5118,18 @@ async function processTelegramCallback(
         try {
             const closed = await finishSalesApplication(clientId);
 
-            setClientMode(
-                clientId,
-                'AI'
-            );
+            // Закрытие заявки и переключение режима — две отдельные операции.
+            // Если вторая не удалась, не сообщаем менеджеру, что сама заявка не закрыта.
+            try {
+                await setClientMode(clientId, 'AI');
+            } catch (modeError) {
+                error('❌ Application closed, but AI mode was not persisted:', clientId, modeError.message);
+                await sendTelegramMessage(
+                    callbackChatId,
+                    `Заявка закрыта, но не удалось сохранить режим AI для ${clientId}. После восстановления связи с базой включите AI повторно.`
+                );
+                return;
+            }
 
             // Клиенту ничего не отправляем: закрытие происходит тихо.
             // Режим AI уже включён, следующее сообщение начнёт новый диалог.
@@ -5215,6 +5218,9 @@ async function telegramPoll() {
 
                 let updateHandled = false;
                 let updateClaimed = false;
+                let updateClaimToken = null;
+                let claimHeartbeatTimer = null;
+                let claimHeartbeatWork = Promise.resolve();
                 try {
                     const claimResult = await claimTelegramUpdate(update.update_id);
                     if (claimResult === false) {
@@ -5230,6 +5236,24 @@ async function telegramPoll() {
                         break;
                     }
                     updateClaimed = true;
+                    updateClaimToken = claimResult;
+
+                    // Пока update обрабатывается (в том числе во время DeepSeek),
+                    // продлеваем lease. После падения процесса heartbeat прекратится,
+                    // и другой запуск сможет забрать update примерно через 90 секунд.
+                    claimHeartbeatTimer = setInterval(() => {
+                        claimHeartbeatWork = claimHeartbeatWork.then(async () => {
+                            const renewed = await renewTelegramUpdateClaim(
+                                update.update_id,
+                                updateClaimToken
+                            );
+                            if (!renewed) {
+                                warn('⚠️ Telegram update claim heartbeat lost:', update.update_id);
+                            }
+                        }).catch(heartbeatError => {
+                            warn('⚠️ Telegram update claim heartbeat failed:', heartbeatError.message);
+                        });
+                    }, 30000);
 
                     if (
                         update.callback_query
@@ -5286,11 +5310,15 @@ async function telegramPoll() {
                         }
                     }
 
-                    await markTelegramUpdateProcessed(update.update_id);
+                    if (claimHeartbeatTimer) clearInterval(claimHeartbeatTimer);
+                    await claimHeartbeatWork;
+                    await markTelegramUpdateProcessed(update.update_id, updateClaimToken);
                     updateHandled = true;
                 } catch (e) {
+                    if (claimHeartbeatTimer) clearInterval(claimHeartbeatTimer);
+                    await claimHeartbeatWork;
                     if (updateClaimed) {
-                        try { await markTelegramUpdateFailed(update.update_id, e.message); }
+                        try { await markTelegramUpdateFailed(update.update_id, updateClaimToken, e.message); }
                         catch (markError) { error('Could not mark Telegram update failed:', markError.message); }
                     }
 
@@ -5907,7 +5935,7 @@ console.log(
                 managerText === '#AI' ||
                 managerText === '/ai'
             ) {
-                setClientMode(
+                await setClientMode(
                     telegramChatId,
                     'AI'
                 );
@@ -5958,7 +5986,7 @@ console.log(
                 managerText === '#MANAGER' ||
                 managerText === '/manager'
             ) {
-                setClientMode(
+                await setClientMode(
                     telegramChatId,
                     'MANAGER'
                 );
@@ -6005,7 +6033,7 @@ console.log(
                 continue;
             }
 
-            setClientMode(
+            await setClientMode(
                 telegramChatId,
                 'MANAGER'
             );

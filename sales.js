@@ -282,6 +282,7 @@ function ensureStateExtras(state) {
     if (!state) return state;
     if (!state.project) state.project = {};
     const p = state.project;
+    if (!Array.isArray(p.equipment)) p.equipment = [];
     if (p.multiDay === undefined) p.multiDay = null;
     if (p.readyChoice === undefined) p.readyChoice = null;
     if (p.budget === undefined) p.budget = null;
@@ -393,6 +394,11 @@ async function persistSalesState(
 
     refreshApplicationCode(state);
 
+    // Статус выставляем ДО сериализации: именно это значение попадёт в Turso.
+    // Если все попытки завершатся ошибкой, ниже он будет заменён на failed в RAM.
+    state.persistenceStatus = 'saved';
+    state.persistenceError = null;
+
     // Ограниченные повторы для временных сбоев Turso. Диалог не ждёт
     // бесконечно, но ошибка больше не маскируется как успешное сохранение.
     const maxAttempts = 3;
@@ -401,8 +407,6 @@ async function persistSalesState(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
             await saveSalesState(state);
-            state.persistenceStatus = 'saved';
-            state.persistenceError = null;
             lastError = null;
             break;
         } catch (error) {
@@ -851,6 +855,68 @@ function parseRussianDateMentions(text) {
 }
 
 
+// Определяет роль конкретной даты по ближайшему смысловому контексту
+// внутри предложения. Используется и для дат мероприятия, и для готовности,
+// монтажа и демонтажа, чтобы поздняя дата демонтажа не стала readyDate.
+function getDateMentionRole(text, mention) {
+    const value = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const eventWords = /(?:мероприят\w*|корпоратив\w*|конференц\w*|концерт\w*|выставк\w*|фестивал\w*|форум\w*|презентац\w*|свадьб\w*|турнир\w*|матч\w*|событи\w*)/i;
+    // Не допускаем совпадения «монтаж» внутри слова «демонтаж».
+    const mountWords = /(?<![а-яё])(?:монтаж\w*|монтир\w*|установк\w*|сборк\w*)/i;
+    const demountWords = /(?:демонтаж\w*|демонтир\w*|разборк\w*|сняти\w*)/i;
+    const readyWords = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|готов\w*.{0,35}оборудован\w*)/i;
+
+    const left = Math.max(
+        value.lastIndexOf('.', mention.index - 1),
+        value.lastIndexOf('!', mention.index - 1),
+        value.lastIndexOf('?', mention.index - 1),
+        value.lastIndexOf(';', mention.index - 1),
+        value.lastIndexOf('\n', mention.index - 1)
+    ) + 1;
+    const ends = ['.', '!', '?', ';', '\n']
+        .map(ch => value.indexOf(ch, mention.index))
+        .filter(pos => pos !== -1);
+    const right = ends.length ? Math.min(...ends) : value.length;
+    const before = value.slice(left, mention.index);
+    const after = value.slice(mention.index, right);
+
+    // Сначала проверяем процессы оборудования. Они имеют приоритет над словом
+    // «мероприятие» в конструкциях вроде «готовность к началу мероприятия»
+    // или «демонтаж после окончания мероприятия».
+    const processRoleMatches = [
+        { role: 'mount', index: before.search(mountWords) },
+        { role: 'demount', index: before.search(demountWords) },
+        { role: 'ready', index: before.search(readyWords) }
+    ].filter(item => item.index >= 0).sort((a, b) => b.index - a.index);
+    const eventIndex = before.search(eventWords);
+
+    if (processRoleMatches.length) {
+        const processRole = processRoleMatches[0];
+        if (eventIndex > processRole.index) {
+            const between = before.slice(processRole.index, eventIndex);
+            // «к началу мероприятия», «после окончания мероприятия»,
+            // «монтаж перед мероприятием» — дата всё ещё относится к процессу.
+            if (/(?:после|перед|до\s+мероприят|к\s+начал|окончан)/i.test(between)) {
+                return processRole.role;
+            }
+            return 'event';
+        }
+        return processRole.role;
+    }
+    if (eventIndex >= 0) return 'event';
+
+    // Поддерживаем и обратный порядок: «15 сентября — мероприятие»,
+    // «14 сентября — монтаж», «16 сентября — демонтаж».
+    const followingRoleMatches = [
+        { role: 'event', index: after.search(eventWords) },
+        { role: 'mount', index: after.search(mountWords) },
+        { role: 'demount', index: after.search(demountWords) },
+        { role: 'ready', index: after.search(readyWords) }
+    ].filter(item => item.index >= 0).sort((a, b) => a.index - b.index);
+
+    return followingRoleMatches[0]?.role || null;
+}
+
 // Определяет даты именно мероприятия, не путая их с монтажом,
 // готовностью оборудования и демонтажом. Это важно, когда клиент
 // перечисляет несколько разных дат в одном сообщении.
@@ -860,38 +926,11 @@ function extractExplicitEventDates(text) {
     if (!mentions.length) return null;
 
     const eventWords = /(?:мероприят\w*|корпоратив\w*|конференц\w*|концерт\w*|выставк\w*|фестивал\w*|форум\w*|презентац\w*|свадьб\w*|турнир\w*|матч\w*|событи\w*)/i;
-    const mountWords = /(?:монтаж\w*|монтир\w*|установк\w*|сборк\w*)/i;
-    const demountWords = /(?:демонтаж\w*|демонтир\w*|разборк\w*|сняти\w*)/i;
-    const readyWords = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|готов\w*.{0,35}оборудован\w*)/i;
-
-    const sentenceBounds = (index) => {
-        const left = Math.max(
-            value.lastIndexOf('.', index - 1),
-            value.lastIndexOf('!', index - 1),
-            value.lastIndexOf('?', index - 1),
-            value.lastIndexOf(';', index - 1),
-            value.lastIndexOf('\n', index - 1)
-        ) + 1;
-        const ends = ['.', '!', '?', ';', '\n']
-            .map(ch => value.indexOf(ch, index))
-            .filter(pos => pos !== -1);
-        return { left, right: ends.length ? Math.min(...ends) : value.length };
-    };
 
     const eventDates = [];
     const otherProcessDates = [];
     for (const mention of mentions) {
-        const bounds = sentenceBounds(mention.index);
-        const before = value.slice(bounds.left, mention.index);
-        const after = value.slice(mention.index, bounds.right);
-        const roleMatches = [
-            { role: 'event', index: Math.max(before.search(eventWords) === -1 ? -1 : before.search(eventWords), -1) },
-            { role: 'mount', index: Math.max(before.search(mountWords) === -1 ? -1 : before.search(mountWords), -1) },
-            { role: 'demount', index: Math.max(before.search(demountWords) === -1 ? -1 : before.search(demountWords), -1) },
-            { role: 'ready', index: Math.max(before.search(readyWords) === -1 ? -1 : before.search(readyWords), -1) }
-        ].filter(item => item.index >= 0).sort((a, b) => b.index - a.index);
-
-        const role = roleMatches[0]?.role || null;
+        const role = getDateMentionRole(value, mention);
         if (role === 'event') {
             eventDates.push(mention.date.slice(0, 10));
         } else if (role === 'mount' || role === 'demount' || role === 'ready') {
@@ -932,7 +971,7 @@ function applyExplicitEventDates(state, text) {
 
     const p = state.project;
     const keepTime = (current, date) => {
-        const time = String(current || '').match(/\\s+(\\d{1,2}:\\d{2})$/)?.[1] || '';
+        const time = String(current || '').match(/\s+(\d{1,2}:\d{2})$/)?.[1] || '';
         return `${date}${time ? ` ${time}` : ''}`;
     };
 
@@ -975,12 +1014,34 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
 
     if (expectedField === 'readyDate' && applyRelativeReadiness(state, text)) return;
 
-    // Количество дней, названное клиентом в свободной форме.
-    if (state.project.multiDay === null || state.project.multiDay === undefined) {
-        if (/(?:в\s+один\s+день|один\s+день|однодневн[а-яё]*|только\s+один\s+день)/i.test(lower)) {
-            state.project.multiDay = false;
-        } else if (/(?:несколько\s+дней|многодневн[а-яё]*|(?<![а-яё\d])(?:2|3|4|5|6|7|два|три|четыре|пять)\s+дн(?:я|ей)(?![а-яё])|(?<![а-яё])двух\s+дн|(?<![а-яё])тр[её]х\s+дн)/i.test(lower)) {
-            state.project.multiDay = true;
+    // Явное исправление продолжительности должно обновлять и уже заданный multiDay.
+    // Если клиент меняет однодневное мероприятие на многодневное, старая дата
+    // окончания не должна автоматически становиться датой окончания нового периода.
+    const oneDayMatch = lower.match(/(?:в\s+один\s+день|один\s+день|однодневн[а-яё]*|только\s+один\s+день)/i);
+    const multiDayMatch = lower.match(/(?:несколько\s+дней|многодневн[а-яё]*|(?<![а-яё\d])(?:2|3|4|5|6|7|два|три|четыре|пять)\s+дн(?:я|ей)(?![а-яё])|(?<![а-яё])двух\s+дн|(?<![а-яё])тр[её]х\s+дн)/i);
+    const isNegatedDuration = match => {
+        if (!match) return false;
+        const prefix = lower.slice(Math.max(0, match.index - 8), match.index);
+        return /(?:\bне\s+(?:в\s+)?)$/i.test(prefix);
+    };
+    const validOneDayMatch = isNegatedDuration(oneDayMatch) ? null : oneDayMatch;
+    const validMultiDayMatch = isNegatedDuration(multiDayMatch) ? null : multiDayMatch;
+    const durationMatch = !validOneDayMatch
+        ? validMultiDayMatch
+        : !validMultiDayMatch
+            ? validOneDayMatch
+            : (validOneDayMatch.index > validMultiDayMatch.index ? validOneDayMatch : validMultiDayMatch);
+
+    if (durationMatch) {
+        const nextMultiDay = durationMatch === validMultiDayMatch;
+        const previousMultiDay = state.project.multiDay;
+        state.project.multiDay = nextMultiDay;
+
+        if (nextMultiDay && previousMultiDay !== true) {
+            state.project.dateEnd = null;
+            state.confirmationStatus = state.confirmationStatus || {};
+            state.confirmationStatus.dateEnd = 'unknown';
+            if (state.deferredFields) delete state.deferredFields.dateEnd;
         }
     }
 
@@ -1014,6 +1075,14 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
     // Время готовности оборудования нельзя принимать за время окончания мероприятия.
     // Если дата готовности не названа, но клиент говорит «в этот же день», используем дату события.
     const mentions = parseRussianDateMentions(value);
+    const dateRoles = mentions.map(mention => ({
+        ...mention,
+        role: getDateMentionRole(value, mention)
+    }));
+    const readyDateMentions = dateRoles.filter(mention => mention.role === 'ready');
+    const eventDateMentions = dateRoles.filter(mention => mention.role === 'event');
+    const explicitReadyMention = readyDateMentions[readyDateMentions.length - 1] || null;
+    const eventDateForReadiness = eventDateMentions[eventDateMentions.length - 1] || null;
     const ambiguousEndDate = expectedField === 'dateEnd' && mentions.length >= 2 && /\b(?:или|либо)\b/i.test(lower);
     if (ambiguousEndDate) {
         // Не выбираем один из нескольких предложенных дней автоматически.
@@ -1031,7 +1100,9 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
             let from = fmt(firstRangeTime), to = fmt(secondRangeTime);
             if (to < from) [from, to] = [to, from];
             state.project.readyDateTimeRange = `${from}–${to}`;
-            const readyDate = String(state.project.readyDate || '').slice(0, 10) || (mentions.length ? mentions[mentions.length - 1].date.slice(0, 10) : '');
+            const readyDate = explicitReadyMention?.date.slice(0, 10) ||
+                String(state.project.readyDate || '').slice(0, 10) ||
+                eventDateForReadiness?.date.slice(0, 10) || '';
             if (readyDate && /^\d{4}-\d{2}-\d{2}$/.test(readyDate)) {
                 state.project.readyDate = `${readyDate} ${from}`;
                 state.project.readyDateApproximate = true;
@@ -1043,7 +1114,7 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
     }
 
     if (hasReadyContext && /(?:\b\d{1,2}:[0-5]\d\b|(?:^|\s)(?:в|к|до|около|примерно)\s*\d{1,2}(?!\d)|(?:^|\s)\d{1,2}\s*(?:утра|дня|вечера|ночи)(?=\s|$|[,.;!?]))/i.test(lower)) {
-        let readyDate = mentions.length ? mentions[mentions.length - 1].date.slice(0, 10) : '';
+        let readyDate = explicitReadyMention?.date.slice(0, 10) || eventDateForReadiness?.date.slice(0, 10) || '';
         if (!readyDate && /(?:в\s+этот\s+же\s+день|того\s+же\s+дня|в\s+тот\s+же\s+день)/i.test(lower)) {
             readyDate = String(state.project.dateStart || state.project.dateEnd || '').slice(0, 10);
         }
@@ -1062,8 +1133,9 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
 
     // В первом описании проекта дата готовности часто указывается отдельной фразой:
     // «С 5 по 8 декабря, всё должно стоять 4 декабря».
-    if (hasReadyContext && mentions.length) {
-        const readinessMention = mentions[mentions.length - 1];
+    const readinessMention = explicitReadyMention || eventDateForReadiness ||
+        (mentions.length === 1 ? mentions[0] : null);
+    if (hasReadyContext && readinessMention) {
         const readyDateOnly = readinessMention.date.slice(0, 10);
         if (!state.project.readyDate || !hasDateOrDateTime(state.project.readyDate) ||
             !String(state.project.readyDate).startsWith(readyDateOnly)) {
@@ -1083,7 +1155,9 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
         }
     };
     // Если в одном сообщении есть дата готовности, не принимаем её за дату окончания.
-    const eventMentions = hasReadyContext && mentions.length >= 2 ? mentions.slice(0, -1) : mentions;
+    const eventMentions = eventDateMentions.length
+        ? eventDateMentions
+        : (hasReadyContext ? [] : mentions);
     if (eventMentions.length >= 2) {
         assignDateIfUseful('dateStart', eventMentions[0].date);
         assignDateIfUseful('dateEnd', eventMentions[1].date);
@@ -2030,9 +2104,12 @@ function getEquipmentMentions(text) {
     };
     const categoryAlternation = Object.values(rules).map(rule => rule.source).join('|');
     const negativePatterns = [
-        new RegExp(`(?:^|[\\s,;])(?:без|убрать|уберите|исключить|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi'),
-        new RegExp(`(?:^|[\\s,;])не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)\\s+(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi'),
-        new RegExp(`(?:${categoryAlternation})[а-яё]*\\s+не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)(?=$|[\\s,;.!?])`, 'gi')
+        new RegExp(`(?:^|[\\s,;])(?:без|убрать|уберите|исключить|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
+        new RegExp(`(?:^|[\\s,;])не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)\\s+(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
+        new RegExp(`(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:${categoryAlternation})[а-яё]*)*\\s+не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)(?=$|[\\s,;.!?])`, 'gi'),
+        // В конструкциях «вместо звука нужен свет» и «замените звук на свет»
+        // первая категория является удаляемой, последующие — новым комплектом.
+        new RegExp(`(?:^|[\\s,;])(?:вместо|замен(?:ить|яем|ите))\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi')
     ];
     let negativeText = source;
     for (const pattern of negativePatterns) negativeText = negativeText.replace(pattern, ' ');
@@ -2044,15 +2121,17 @@ function getEquipmentMentions(text) {
         .filter(([, re]) => re.test(source) && !re.test(negativeText))
         .map(([key]) => key);
 
-    const replacement = /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\\s+все|только\s+(?:нужн|треб|звук|свет|экран|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
-    const explicitAdd = /(?:добав(?:ьте|ить)|еще\s+нужн|также\s+нужн|плюс\s+нужн)/i.test(source);
-    return { mentioned, removed, replacement, explicitAdd };
+    const replacement = /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\s+все|только\s+(?:нужн|треб|звук|свет|экран|led|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
+    const clearAll = /(?:убер(?:ите|и)\s+все\s+(?:оборудован\w*|комплект\w*|позици\w*)|остав(?:ьте|ить)\s+без\s+оборудован\w*|ничего\s+из\s+оборудован\w*\s+не\s+нужно)/i.test(source);
+    const cancelReplacement = /(?:остав(?:ьте|ить)\s+как\s+было|отмен(?:ите|ить)\s+(?:замену|замены)|не\s+надо\s+(?:менять|заменять)|верните\s+как\s+было)/i.test(source);
+    return { mentioned, removed, replacement, clearAll, cancelReplacement };
 }
 
 function mergeProjectData(
     state,
     extracted,
-    sourceText = ''
+    sourceText = '',
+    options = {}
 ) {
 
     if (!extracted) return;
@@ -2217,38 +2296,106 @@ function mergeProjectData(
     // список и записывает его напрямую.
 
     const equipmentUpdate = getEquipmentMentions(source);
-    if (Array.isArray(extracted.equipment) || equipmentUpdate.removed.length || equipmentUpdate.replacement) {
+    let hasReplacementTarget = false;
+    let equipmentReplacementNeedsClarification = false;
+    const replacementPending = Boolean(state.pendingEquipmentReplacement);
+
+    // Вопрос клиента об оборудовании не является командой изменить комплект.
+    // Особенно важно это, когда ожидается уточнение после неполной просьбы о замене.
+    if (!options.isQuestionIntent) {
         const currentEquipment = Array.isArray(p.equipment) ? p.equipment : [];
         const newEquipment = normalizeEquipment(Array.isArray(extracted.equipment) ? extracted.equipment : []);
-        const replaceEquipment = equipmentUpdate.replacement || (mainPeriodDateChanged && Array.isArray(extracted.equipment));
-        let nextEquipment = replaceEquipment
-            ? [...newEquipment]
-            : [...currentEquipment, ...newEquipment];
-        if (equipmentUpdate.removed.length) {
-            nextEquipment = nextEquipment.filter(item => !equipmentUpdate.removed.includes(item));
-        }
-        if (replaceEquipment && !newEquipment.length && equipmentUpdate.mentioned.length) {
-            nextEquipment = equipmentUpdate.mentioned.filter(item => !equipmentUpdate.removed.includes(item));
-        }
-        p.equipment = [...new Set(nextEquipment)].filter(item => ['sound', 'led', 'light', 'stage'].includes(item));
-        const equipmentUncertain = hasUncertainty && /сцен|конструкц|звук|акустик|свет|экран|оборудован|ферм|подиум/i.test(source);
-        state.confirmationStatus.equipment = equipmentUncertain ? 'tentative' : 'confirmed';
+        const mentionedTargets = equipmentUpdate.mentioned.filter(item => !equipmentUpdate.removed.includes(item));
+        hasReplacementTarget = newEquipment.length > 0 || mentionedTargets.length > 0;
 
-        if (p.equipment.length && state.deferredFields) {
-            delete state.deferredFields.equipment;
+        if (replacementPending && equipmentUpdate.cancelReplacement) {
+            const previousStatus = state.pendingEquipmentReplacement.previousStatus;
+            delete state.pendingEquipmentReplacement;
+            if (state.deferredFields) delete state.deferredFields.equipment;
+            if (previousStatus) state.confirmationStatus.equipment = previousStatus;
+            else delete state.confirmationStatus.equipment;
+        } else if (equipmentUpdate.clearAll) {
+            p.equipment = [];
+            delete state.pendingEquipmentReplacement;
+            if (state.deferredFields) delete state.deferredFields.equipment;
+            state.confirmationStatus.equipment = 'confirmed';
+        } else if (
+            (equipmentUpdate.replacement || replacementPending) &&
+            !hasReplacementTarget
+        ) {
+            equipmentReplacementNeedsClarification = true;
+            // Не стираем текущий комплект, если клиент попросил замену,
+            // но ещё не сообщил, что должно войти в новый комплект.
+            if (!replacementPending) {
+                state.pendingEquipmentReplacement = {
+                    previousStatus: state.confirmationStatus.equipment || null
+                };
+            }
+            state.deferredFields = state.deferredFields || {};
+            state.deferredFields.equipment = 'Клиент попросил заменить оборудование, но новый состав комплекта ещё не указан.';
+            state.confirmationStatus.equipment = 'tentative';
+        } else if (
+            Array.isArray(extracted.equipment) ||
+            equipmentUpdate.removed.length ||
+            equipmentUpdate.replacement ||
+            replacementPending
+        ) {
+            const replaceEquipment = replacementPending ||
+                (equipmentUpdate.replacement && hasReplacementTarget) ||
+                (mainPeriodDateChanged && Array.isArray(extracted.equipment));
+
+            let nextEquipment = replaceEquipment
+                ? [...newEquipment]
+                : [...currentEquipment, ...newEquipment];
+
+            if (equipmentUpdate.removed.length) {
+                nextEquipment = nextEquipment.filter(item => !equipmentUpdate.removed.includes(item));
+            }
+
+            if (replaceEquipment && !newEquipment.length && mentionedTargets.length) {
+                nextEquipment = [...mentionedTargets];
+            }
+
+            p.equipment = [...new Set(nextEquipment)].filter(item => ['sound', 'led', 'light', 'stage'].includes(item));
+            const equipmentUncertain = hasUncertainty && /сцен|конструкц|звук|акустик|свет|экран|оборудован|ферм|подиум/i.test(source);
+            state.confirmationStatus.equipment = equipmentUncertain ? 'tentative' : 'confirmed';
+
+            delete state.pendingEquipmentReplacement;
+            if (state.deferredFields) delete state.deferredFields.equipment;
         }
     }
 
-    // Описание сцены/подиума само по себе подтверждает направление stage.
-    // Иначе cleanDependentFields() удалит stageDetails, если модель не вернула
-    // категорию equipment в том же extraction.
-    const hasStageDescription = Boolean(
-        p.stageDetails && normalizeNotRequired(p.stageDetails) !== 'not_required'
-    );
-    if (hasStageDescription) {
+    // Свежие технические детали могут подтвердить категорию оборудования,
+    // даже если extraction не вернул её в equipment в том же ответе.
+    // Не используем старые значения из state.project: иначе удалённая категория
+    // могла бы автоматически добавиться обратно.
+    const categoryDetailFields = {
+        stage: ['stageDetails', 'stageSurface'],
+        sound: ['soundDetails', 'backline', 'soundRider'],
+        light: ['lightDetails', 'lightFixtures'],
+        led: ['ledDetails', 'ledContent', 'ledSuspension']
+    };
+
+    for (const [category, detailFields] of Object.entries(categoryDetailFields)) {
+        if (options.isQuestionIntent) continue;
+        const hasFreshDetails = detailFields.some(field => {
+            const value = extracted[field];
+            return value !== undefined && value !== null && value !== '' &&
+                normalizeNotRequired(cleanString(value)) !== 'not_required';
+        });
+        const explicitlyExcluded = equipmentUpdate.clearAll ||
+            equipmentReplacementNeedsClarification ||
+            (replacementPending && equipmentUpdate.cancelReplacement) ||
+            equipmentUpdate.removed.includes(category) ||
+            (equipmentUpdate.replacement && hasReplacementTarget && !p.equipment.includes(category));
+
+        if (!hasFreshDetails || explicitlyExcluded) continue;
+
         if (!Array.isArray(p.equipment)) p.equipment = [];
-        if (!p.equipment.includes('stage')) p.equipment.push('stage');
-        if (!['confirmed', 'tentative', 'unknown'].includes(state.confirmationStatus.equipment)) state.confirmationStatus.equipment = 'confirmed';
+        if (!p.equipment.includes(category)) p.equipment.push(category);
+        if (!['confirmed', 'tentative', 'unknown'].includes(state.confirmationStatus.equipment)) {
+            state.confirmationStatus.equipment = 'confirmed';
+        }
         if (state.deferredFields) delete state.deferredFields.equipment;
     }
 
@@ -2794,6 +2941,65 @@ function syncEventDays(state) {
     }
 }
 
+// Подготавливает даты перед расчётом следующего шага воронки.
+// Вызывается явно после изменения данных клиента. calculateMissing() использует
+// эту функцию только на копии состояния, чтобы оставаться read-only.
+function prepareProjectDates(state) {
+    if (!state || !state.project) return;
+    const p = state.project;
+
+    // Сохраняем прежний порядок: до блока дат воронка должна пройти
+    // формат, оборудование, уровень/число гостей и персонал.
+    if (!p.eventType && !isDeferred(state, 'eventType')) return;
+    if (
+        state.pendingEquipmentReplacement ||
+        ((!Array.isArray(p.equipment) || p.equipment.length === 0) && !isDeferred(state, 'equipment'))
+    ) return;
+    if (
+        (p.eventType === 'concerts' || p.eventType === 'sports') &&
+        !p.eventLevel && !isDeferred(state, 'eventLevel')
+    ) return;
+    if (
+        p.eventType === 'corporate' &&
+        (p.guestCount === null || p.guestCount === undefined) &&
+        !isDeferred(state, 'guestCount')
+    ) return;
+    if (!p.personnel && !isDeferred(state, 'personnel')) return;
+    if (p.personnel === 'other' && !p.personnelDetails && !isDeferred(state, 'personnelDetails')) return;
+
+    syncEventDays(state);
+    syncReadyDate(state);
+
+    const hasStartDate = hasDateOrDateTime(p.dateStart);
+    const hasEndDate = hasDateOrDateTime(p.dateEnd);
+    if (p.multiDay !== true && p.multiDay !== false && hasStartDate && hasEndDate) {
+        p.multiDay = String(p.dateStart).slice(0, 10) !== String(p.dateEnd).slice(0, 10);
+    }
+
+    // Проверка готовности выполняется только тогда, когда известны обе даты
+    // и время: это сохраняет прежний момент валидации.
+    if (!hasDateAndTime(p.dateStart) || !hasDateAndTime(p.dateEnd) || !hasDateAndTime(p.readyDate)) return;
+
+    const startDate = parseIsoDateTime(p.dateStart);
+    const endDate = parseIsoDateTime(p.dateEnd);
+    // Если даты мероприятия конфликтуют, сначала просим исправить именно их.
+    // Не отклоняем готовность до устранения этого конфликта.
+    if (startDate && endDate && endDate < startDate) return;
+
+    const readyDate = parseIsoDateTime(p.readyDate);
+    if (startDate && readyDate && readyDate > startDate) {
+        const rejectedReadyDate = String(p.readyDate);
+        deferField(
+            state,
+            'readyDate',
+            `Указана готовность ${rejectedReadyDate}, но мероприятие начинается ${p.dateStart}. Нужно уточнить дату и время готовности оборудования.`
+        );
+        p.readyDate = null;
+        state.confirmationStatus = state.confirmationStatus || {};
+        state.confirmationStatus.readyDate = 'tentative';
+    }
+}
+
 // ============================================================
 // CALCULATE MISSING
 // ============================================================
@@ -2820,17 +3026,25 @@ function syncEventDays(state) {
 
 function calculateMissing(state) {
 
-    const p = state.project;
-    if (!state.deferredFields) state.deferredFields = {};
-    if (!Array.isArray(p.equipment)) p.equipment = [];
+    // Работаем с копией: вспомогательная проверка не должна менять заявку,
+    // даже если её вызвали при проверке устаревшей кнопки или построении сводки.
+    const evaluationState = {
+        ...state,
+        project: { ...state.project },
+        deferredFields: { ...(state.deferredFields || {}) },
+        confirmationStatus: { ...(state.confirmationStatus || {}) }
+    };
+    prepareProjectDates(evaluationState);
 
+    const p = evaluationState.project;
+    const equipment = Array.isArray(p.equipment) ? p.equipment : [];
     const missing = [];
 
     // --------------------------------------------------------
     // 1. EVENT TYPE
     // --------------------------------------------------------
 
-    if (!p.eventType && !isDeferred(state, 'eventType')) {
+    if (!p.eventType && !isDeferred(evaluationState, 'eventType')) {
 
         missing.push({
             field: 'eventType',
@@ -2846,9 +3060,8 @@ function calculateMissing(state) {
 // --------------------------------------------------------
 
 if (
-    (!Array.isArray(p.equipment) ||
-    p.equipment.length === 0) &&
-    !isDeferred(state, 'equipment')
+    state.pendingEquipmentReplacement ||
+    ((!Array.isArray(p.equipment) || p.equipment.length === 0) && !isDeferred(evaluationState, 'equipment'))
 ) {
 
     missing.push({
@@ -2869,7 +3082,7 @@ if (
     p.eventType === 'sports'
 ) {
 
-    if (!p.eventLevel && !isDeferred(state, 'eventLevel')) {
+    if (!p.eventLevel && !isDeferred(evaluationState, 'eventLevel')) {
 
         missing.push({
             field: 'eventLevel',
@@ -2885,7 +3098,7 @@ if (
 
     if (
         (p.guestCount === null || p.guestCount === undefined) &&
-        !isDeferred(state, 'guestCount')
+        !isDeferred(evaluationState, 'guestCount')
     ) {
 
         missing.push({
@@ -2902,7 +3115,7 @@ if (
     // 4. PERSONNEL
     // --------------------------------------------------------
 
-    if (!p.personnel && !isDeferred(state, 'personnel')) {
+    if (!p.personnel && !isDeferred(evaluationState, 'personnel')) {
 
         missing.push({
             field: 'personnel',
@@ -2920,7 +3133,7 @@ if (
     if (
         p.personnel === 'other' &&
         !p.personnelDetails &&
-        !isDeferred(state, 'personnelDetails')
+        !isDeferred(evaluationState, 'personnelDetails')
     ) {
 
         missing.push({
@@ -2938,19 +3151,12 @@ if (
     // Порядок: один день / несколько -> дата начала -> дата окончания
     // (только для нескольких дней) -> время начала и окончания одним вопросом
     // -> готовность оборудования (дата + время, это влияет на стоимость).
-    syncEventDays(state);
-    syncReadyDate(state);
-
-    const hasStartDate = hasDateOrDateTime(p.dateStart);
+        const hasStartDate = hasDateOrDateTime(p.dateStart);
     const hasEndDate = hasDateOrDateTime(p.dateEnd);
 
     if (p.multiDay !== true && p.multiDay !== false) {
-        if (hasStartDate && hasEndDate) {
-            p.multiDay = String(p.dateStart).slice(0, 10) !== String(p.dateEnd).slice(0, 10);
-        } else {
-            missing.push({ field: 'eventDays', action: 'ask_days' });
-            return missing;
-        }
+        missing.push({ field: 'eventDays', action: 'ask_days' });
+        return missing;
     }
 
     if (!hasStartDate) {
@@ -2982,7 +3188,9 @@ if (
     if (!hasDateOrDateTime(p.readyDate)) {
         missing.push({
             field: 'readyDate',
-            action: p.readyChoice === 'earlier' ? 'ask_ready_date' : 'ask_ready_choice'
+            action: isDeferred(evaluationState, 'readyDate') || p.readyChoice === 'earlier'
+                ? 'ask_ready_date'
+                : 'ask_ready_choice'
         });
         return missing;
     }
@@ -2999,30 +3207,12 @@ if (
         return missing;
     }
 
-    // Оборудование должно быть готово к началу мероприятия, а не после него.
-    // Сохраняем ошибочное значение в deferredFields для менеджера, но убираем
-    // его из подтверждённых данных и просим клиента указать корректную готовность.
-    const readyDate = parseIsoDateTime(p.readyDate);
-    if (startDate && readyDate && readyDate > startDate) {
-        const rejectedReadyDate = String(p.readyDate);
-        deferField(
-            state,
-            'readyDate',
-            `Указана готовность ${rejectedReadyDate}, но мероприятие начинается ${p.dateStart}. Нужно уточнить дату и время готовности оборудования.`
-        );
-        p.readyDate = null;
-        state.confirmationStatus = state.confirmationStatus || {};
-        state.confirmationStatus.readyDate = 'tentative';
-        missing.push({ field: 'readyDate', action: 'ask_ready_date' });
-        return missing;
-    }
-
 
     // --------------------------------------------------------
     // 6. LOCATION
     // --------------------------------------------------------
 
-    if (!p.location && !isDeferred(state, 'location')) {
+    if (!p.location && !isDeferred(evaluationState, 'location')) {
 
         missing.push({
             field: 'location',
@@ -3033,7 +3223,7 @@ if (
     }
 
     // Адрес назван без города («футбольный манеж»): уточняем город один раз.
-    if (p.location && !p.city && !isDeferred(state, 'city') && !locationHasCity(p.location)) {
+    if (p.location && !p.city && !isDeferred(evaluationState, 'city') && !locationHasCity(p.location)) {
 
         missing.push({
             field: 'city',
@@ -3048,7 +3238,7 @@ if (
     // 7. PLACE
     // --------------------------------------------------------
 
-    if (!p.place && !isDeferred(state, 'place')) {
+    if (!p.place && !isDeferred(evaluationState, 'place')) {
 
         missing.push({
             field: 'place',
@@ -3066,7 +3256,7 @@ if (
     if (
         p.place === 'indoor' &&
         p.floor === null &&
-        !isDeferred(state, 'floor')
+        !isDeferred(evaluationState, 'floor')
     ) {
 
         missing.push({
@@ -3088,7 +3278,7 @@ if (
         p.place === 'indoor' &&
         isAboveFirstFloor(p.floor) &&
         !p.lift &&
-        !isDeferred(state, 'lift')
+        !isDeferred(evaluationState, 'lift')
     ) {
 
         missing.push({
@@ -3113,9 +3303,9 @@ if (
         p.place === 'indoor' &&
         isAboveFirstFloor(p.floor) &&
         p.lift === 'has_lift' &&
-        Array.isArray(p.equipment) && p.equipment.includes('stage') &&
+        Array.isArray(p.equipment) && equipment.includes('stage') &&
         !p.liftDimensions &&
-        !isDeferred(state, 'liftDimensions')
+        !isDeferred(evaluationState, 'liftDimensions')
     ) {
 
         missing.push({
@@ -3133,9 +3323,9 @@ if (
 
     // STAGE
     if (
-        p.equipment.includes('stage') &&
+        equipment.includes('stage') &&
         !p.stageDetails &&
-        !isDeferred(state, 'stageDetails')
+        !isDeferred(evaluationState, 'stageDetails')
     ) {
 
         missing.push({
@@ -3150,12 +3340,12 @@ if (
     // STAGE DIMENSIONS: клиент назвал конструкцию («арка из ферм»), но без размеров.
     // Спрашиваем один раз.
     if (
-        p.equipment.includes('stage') &&
+        equipment.includes('stage') &&
         p.stageDetails &&
         !p.stageDimsAsked &&
         !hasExplicitDimensions(p.stageDetails) &&
         !explicitlyUnknownDimensions(p.stageDetails) &&
-        !isDeferred(state, 'stageDetails')
+        !isDeferred(evaluationState, 'stageDetails')
     ) {
 
         missing.push({
@@ -3169,10 +3359,10 @@ if (
 
     // STAGE SURFACE
     if (
-        p.equipment.includes('stage') &&
+        equipment.includes('stage') &&
         p.place === 'outdoor' &&
         !p.stageSurface &&
-        !isDeferred(state, 'stageSurface')
+        !isDeferred(evaluationState, 'stageSurface')
     ) {
 
         missing.push({
@@ -3186,9 +3376,9 @@ if (
 
     // SOUND
     if (
-        p.equipment.includes('sound') &&
+        equipment.includes('sound') &&
         !p.soundDetails &&
-        !isDeferred(state, 'soundDetails')
+        !isDeferred(evaluationState, 'soundDetails')
     ) {
 
         missing.push({
@@ -3202,9 +3392,9 @@ if (
 
     // SOUND RIDER
     if (
-        p.equipment.includes('sound') &&
+        equipment.includes('sound') &&
         !p.soundRider &&
-        !isDeferred(state, 'soundRider')
+        !isDeferred(evaluationState, 'soundRider')
     ) {
 
         missing.push({
@@ -3218,9 +3408,9 @@ if (
 
     // BACKLINE
     if (
-        p.equipment.includes('sound') &&
+        equipment.includes('sound') &&
         !p.backline &&
-        !isDeferred(state, 'backline')
+        !isDeferred(evaluationState, 'backline')
     ) {
 
         missing.push({
@@ -3234,9 +3424,9 @@ if (
 
     // LIGHT
     if (
-        p.equipment.includes('light') &&
+        equipment.includes('light') &&
         !p.lightDetails &&
-        !isDeferred(state, 'lightDetails')
+        !isDeferred(evaluationState, 'lightDetails')
     ) {
 
         missing.push({
@@ -3250,9 +3440,9 @@ if (
 
     // LIGHT FIXTURES
     if (
-        p.equipment.includes('light') &&
+        equipment.includes('light') &&
         !p.lightFixtures &&
-        !isDeferred(state, 'lightFixtures')
+        !isDeferred(evaluationState, 'lightFixtures')
     ) {
 
         missing.push({
@@ -3270,10 +3460,10 @@ if (
     // оставляет специалистам MLK, фиксируем это как отложенное уточнение.
     const ledDimensionsExplicitlyDeferred =
         explicitlyUnknownDimensions(p.ledDetails) ||
-        /размеры LED-экрана пока неизвестны|размеры.{0,30}(?:неизвестны|не знаю|уточним позже|определим позже)/i.test(String(state.deferredFields.ledDetails || ''));
+        /размеры LED-экрана пока неизвестны|размеры.{0,30}(?:неизвестны|не знаю|уточним позже|определим позже)/i.test(String(evaluationState.deferredFields.ledDetails || ''));
 
     if (
-        p.equipment.includes('led') &&
+        equipment.includes('led') &&
         (!p.ledDetails || ((!hasExplicitDimensions(p.ledDetails) || !hasLedQuantity(p.ledDetails)) && !ledDimensionsExplicitlyDeferred))
     ) {
 
@@ -3287,9 +3477,9 @@ if (
 
 
     if (
-        p.equipment.includes('led') &&
+        equipment.includes('led') &&
         !p.ledContent &&
-        !isDeferred(state, 'ledContent')
+        !isDeferred(evaluationState, 'ledContent')
     ) {
 
         missing.push({
@@ -3302,9 +3492,9 @@ if (
 
 
     if (
-        p.equipment.includes('led') &&
+        equipment.includes('led') &&
         !p.ledSuspension &&
-        !isDeferred(state, 'ledSuspension')
+        !isDeferred(evaluationState, 'ledSuspension')
     ) {
 
         missing.push({
@@ -3320,7 +3510,7 @@ if (
     // 12. MOUNT
     // --------------------------------------------------------
 
-    if (!p.mount && !isDeferred(state, 'mount')) {
+    if (!p.mount && !isDeferred(evaluationState, 'mount')) {
 
         missing.push({
             field: 'mount',
@@ -3338,7 +3528,7 @@ if (
     if (
         p.mount === 'night' &&
         !p.mountTime &&
-        !isDeferred(state, 'mountTime')
+        !isDeferred(evaluationState, 'mountTime')
     ) {
 
         missing.push({
@@ -3354,7 +3544,7 @@ if (
     // 14. DEMOUNT
     // --------------------------------------------------------
 
-    if (!p.demount && !isDeferred(state, 'demount')) {
+    if (!p.demount && !isDeferred(evaluationState, 'demount')) {
 
         missing.push({
             field: 'demount',
@@ -3372,7 +3562,7 @@ if (
     if (
         p.demount === 'deadline' &&
         !p.demountTime &&
-        !isDeferred(state, 'demountTime')
+        !isDeferred(evaluationState, 'demountTime')
     ) {
 
         missing.push({
@@ -4639,6 +4829,9 @@ function buildControlledQuestion(
             return 'Подскажите, пожалуйста, размеры грузового лифта.';
 
         case 'equipment':
+            if (state.pendingEquipmentReplacement) {
+                return 'Понял. Какое оборудование должно быть вместо текущего комплекта? Перечислите, пожалуйста, что должно войти в новый комплект.';
+            }
             return 'Какое оборудование вам необходимо?';
 
         case 'stageDetails':
@@ -6839,6 +7032,7 @@ function applyAction(
                 state.project.equipment = equipment;
                 state.confirmationStatus = state.confirmationStatus || {};
                 state.confirmationStatus.equipment = 'confirmed';
+                delete state.pendingEquipmentReplacement;
                 if (state.deferredFields) delete state.deferredFields.equipment;
 
                 return actionToText(
@@ -6856,6 +7050,7 @@ function applyAction(
             state.project.equipment = [value];
             state.confirmationStatus = state.confirmationStatus || {};
             state.confirmationStatus.equipment = 'confirmed';
+            delete state.pendingEquipmentReplacement;
             if (state.deferredFields) delete state.deferredFields.equipment;
 
             return actionToText(
@@ -8568,13 +8763,13 @@ addHistory(
         if (!isAction && !skipExtraction && !optionalHandled) {
 
             let expectedField = null;
+            let expectedValueBefore = undefined;
             suppressControlledQuestion = isConversationalMetaMessage(userText);
             const datesBefore = {
                 dateStart: state.project.dateStart,
                 dateEnd: state.project.dateEnd,
                 readyDate: state.project.readyDate
             };
-            const expectedValueBefore = expectedField ? state.project[expectedField] : undefined;
 
             try {
 
@@ -8585,6 +8780,14 @@ addHistory(
                 expectedField = (isQuestionIntent || ['equipment', 'other'].includes(state.confirmation.editBlock))
                     ? null
                     : (calculateMissing(state)[0]?.field || inferCorrectionField(state, userText));
+
+                // Сохраняем исходное значение только после определения поля.
+                // Оно нужно preserveUnparsedAnswer(), чтобы отличить реальное
+                // изменение от нераспознанного ответа.
+                expectedValueBefore = expectedField
+                    ? state.project[expectedField]
+                    : undefined;
+
                 endDateCorrectionRequest = expectedField === 'dateEnd' && /(?:дата\s+и\s+время\s+)?окончан\w*.{0,35}(?:поменял\w*|изменил\w*|перенес\w*)|(?:поменял\w*|изменил\w*|перенес\w*).{0,35}(?:дат\w*|врем\w*).{0,25}окончан\w*/i.test(userText);
                 const hasExplicitDateInCorrection = parseRussianDateMentions(userText).length > 0 || /\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b|\b\d{1,2}[./]\d{1,2}(?:[./](?:\d{2}|\d{4}))?\b/i.test(userText);
                 dateStartCorrectionRequest = expectedField === 'dateStart' && !hasExplicitDateInCorrection && /(?:дата\s+начала|начало\s+мероприятия|дата\s+старта).{0,35}(?:друг\w*|поменял\w*|изменил\w*|перенес\w*)|(?:друг\w*|поменял\w*|изменил\w*|перенес\w*).{0,35}(?:дат\w*\s+начала|начал\w*\s+мероприятия)/i.test(userText);
@@ -8794,7 +8997,8 @@ addHistory(
                 mergeProjectData(
                     state,
                     extracted,
-                    userText
+                    userText,
+                    { isQuestionIntent }
                 );
 
                 if (expectedField === 'guestCount') {
@@ -9263,6 +9467,10 @@ addHistory(
         // JS сам определяет следующий вопрос.
         // DeepSeek больше не имеет права выбирать его.
 
+        // Явная синхронизация после применения ответа/действия клиента.
+        // Вспомогательные вызовы calculateMissing() ниже уже не меняют state.
+        prepareProjectDates(state);
+
         const controlledQuestion =
             buildControlledQuestion(
                 state
@@ -9481,18 +9689,29 @@ async function finishSalesApplicationInner(clientId) {
     const clientCompany = existing.client?.company || '';
     const closedApplicationCode = existing.applicationCode || '';
 
-    // Перед сбросом гарантируем, что последняя оперативная история
-    // добавлена в независимый архив client_messages.
-    await persistSalesState(existing);
+    // Сначала гарантируем сохранение текущей заявки и её истории.
+    // При ошибке не сбрасываем состояние в RAM.
+    const existingSaved = await persistSalesState(existing);
+    if (!existingSaved) {
+        throw new Error('Не удалось сохранить текущую заявку перед закрытием. Сброс отменён.');
+    }
 
-    const state = resetSalesClient(clientId, clientName);
+    // Готовим новую заявку отдельно, не подменяя текущую в RAM до успешной
+    // записи в Turso. Иначе при сбое после resetSalesClient старая заявка
+    // останется в БД, а память уже будет показывать пустую новую.
+    const state = createSalesState(clientId, clientName);
     state.client.name = clientName;
     state.client.contacts = clientContacts;
     state.client.company = clientCompany;
     state.history = [];
     state.updatedAt = new Date().toISOString();
 
-    await persistSalesState(state);
+    const newStateSaved = await persistSalesState(state);
+    if (!newStateSaved) {
+        throw new Error('Не удалось сохранить состояние после закрытия. Текущая заявка оставлена без изменений.');
+    }
+
+    salesStates.set(String(clientId || ''), state);
 
     return {
         closedApplicationCode,

@@ -1,6 +1,7 @@
 'use strict';
 
 const { createClient } = require('@libsql/client');
+const crypto = require('crypto');
 
 const TURSO_DATABASE_URL =
     (process.env.TURSO_DATABASE_URL || '').trim();
@@ -128,9 +129,21 @@ async function initStorage() {
                         update_id TEXT PRIMARY KEY,
                         status TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
-                        error_text TEXT
+                        error_text TEXT,
+                        claim_token TEXT
                     )
                 `);
+
+                // Миграция существующих баз: старые записи не имели владельца claim.
+                // Повторный запуск безопасен — ошибку существующего столбца игнорируем.
+                try {
+                    await db.execute(`ALTER TABLE telegram_processed_updates ADD COLUMN claim_token TEXT`);
+                } catch (migrationError) {
+                    const message = String(migrationError?.message || migrationError).toLowerCase();
+                    if (!message.includes('duplicate column') && !message.includes('already exists')) {
+                        throw migrationError;
+                    }
+                }
 
             })();
     }
@@ -547,20 +560,22 @@ async function claimTelegramUpdate(updateId) {
     const db = getTursoClient();
     const id = String(updateId);
     const now = new Date().toISOString();
-    const inserted = await db.execute({
-        sql: `INSERT OR IGNORE INTO telegram_processed_updates (update_id, status, updated_at, error_text) VALUES (?, 'processing', ?, NULL)`,
-        args: [id, now]
-    });
-    if (Number(inserted?.rowsAffected || 0) > 0) return true;
+    const claimToken = crypto.randomUUID();
 
-    // Failed updates and abandoned processing leases older than 10 minutes
-    // may be retried. A currently running update remains claimed.
-    const staleBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-    const reclaimed = await db.execute({
-        sql: `UPDATE telegram_processed_updates SET status = 'processing', updated_at = ?, error_text = NULL WHERE update_id = ? AND (status = 'failed' OR (status = 'processing' AND updated_at < ?))`,
-        args: [now, id, staleBefore]
+    const inserted = await db.execute({
+        sql: `INSERT OR IGNORE INTO telegram_processed_updates (update_id, status, updated_at, error_text, claim_token) VALUES (?, 'processing', ?, NULL, ?)`,
+        args: [id, now, claimToken]
     });
-    if (Number(reclaimed?.rowsAffected || 0) > 0) return true;
+    if (Number(inserted?.rowsAffected || 0) > 0) return claimToken;
+
+    // Lease короткий, но живой обработчик продлевает его heartbeat-ом.
+    // После аварийного завершения update можно восстановить без ожидания 10 минут.
+    const staleBefore = new Date(Date.now() - 90 * 1000).toISOString();
+    const reclaimed = await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'processing', updated_at = ?, error_text = NULL, claim_token = ? WHERE update_id = ? AND (status = 'failed' OR (status = 'processing' AND updated_at < ?))`,
+        args: [now, claimToken, id, staleBefore]
+    });
+    if (Number(reclaimed?.rowsAffected || 0) > 0) return claimToken;
 
     const current = await db.execute({
         sql: `SELECT status FROM telegram_processed_updates WHERE update_id = ? LIMIT 1`,
@@ -568,26 +583,44 @@ async function claimTelegramUpdate(updateId) {
     });
     const status = String(current?.rows?.[0]?.status || '');
     return status === 'processed' ? false : null;
-
 }
 
-async function markTelegramUpdateProcessed(updateId) {
+async function renewTelegramUpdateClaim(updateId, claimToken) {
+    if (!claimToken) return false;
     await initStorage();
     const db = getTursoClient();
-    await db.execute({
-        sql: `UPDATE telegram_processed_updates SET status = 'processed', updated_at = ?, error_text = NULL WHERE update_id = ?`,
-        args: [new Date().toISOString(), String(updateId)]
+    const result = await db.execute({
+        sql: `UPDATE telegram_processed_updates SET updated_at = ? WHERE update_id = ? AND status = 'processing' AND claim_token = ?`,
+        args: [new Date().toISOString(), String(updateId), String(claimToken)]
     });
+    return Number(result?.rowsAffected || 0) > 0;
+}
+
+async function markTelegramUpdateProcessed(updateId, claimToken) {
+    if (!claimToken) throw new Error('Missing Telegram update claim token');
+    await initStorage();
+    const db = getTursoClient();
+    const result = await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'processed', updated_at = ?, error_text = NULL, claim_token = NULL WHERE update_id = ? AND status = 'processing' AND claim_token = ?`,
+        args: [new Date().toISOString(), String(updateId), String(claimToken)]
+    });
+    if (Number(result?.rowsAffected || 0) === 0) {
+        throw new Error(`Telegram update claim lost before completion: ${updateId}`);
+    }
     return true;
 }
 
-async function markTelegramUpdateFailed(updateId, errorText = '') {
+async function markTelegramUpdateFailed(updateId, claimToken, errorText = '') {
+    if (!claimToken) throw new Error('Missing Telegram update claim token');
     await initStorage();
     const db = getTursoClient();
-    await db.execute({
-        sql: `UPDATE telegram_processed_updates SET status = 'failed', updated_at = ?, error_text = ? WHERE update_id = ?`,
-        args: [new Date().toISOString(), String(errorText).slice(0, 1000), String(updateId)]
+    const result = await db.execute({
+        sql: `UPDATE telegram_processed_updates SET status = 'failed', updated_at = ?, error_text = ?, claim_token = NULL WHERE update_id = ? AND status = 'processing' AND claim_token = ?`,
+        args: [new Date().toISOString(), String(errorText).slice(0, 1000), String(updateId), String(claimToken)]
     });
+    if (Number(result?.rowsAffected || 0) === 0) {
+        throw new Error(`Telegram update claim lost before failure mark: ${updateId}`);
+    }
     return true;
 }
 
@@ -652,6 +685,7 @@ module.exports = {
     saveClientMode,
 
     claimTelegramUpdate,
+    renewTelegramUpdateClaim,
     markTelegramUpdateProcessed,
     markTelegramUpdateFailed,
 
