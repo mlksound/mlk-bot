@@ -1059,6 +1059,43 @@ function applyExplicitEventDates(state, text) {
     return true;
 }
 
+function applyExplicitReadinessDateTime(state, text) {
+    const source = String(text || '').trim();
+    const readiness = source.match(/готовност\w*/i) ||
+        source.match(/оборудован\w*.{0,35}готов\w*/i) ||
+        source.match(/должн[аоы]?\s+быть\s+готов\w*/i);
+    if (!readiness || !state?.project) return false;
+
+    // Начинаем именно со слова «готовность/готово», чтобы дата монтажа,
+    // упомянутая раньше в том же предложении, не была принята за readyDate.
+    let readinessClause = source.slice(readiness.index).split(/[.!?;\n]/)[0];
+    const nextProcess = readinessClause.search(/,\s*(?:демонтаж\w*|демонтир\w*|монтаж\w*|монтир\w*|мероприят\w*)/i);
+    if (nextProcess >= 0) readinessClause = readinessClause.slice(0, nextProcess);
+    const time = parseReadinessTime(readinessClause);
+    if (!time) return false;
+
+    const dateMentions = parseRussianDateMentions(readinessClause);
+    let date = dateMentions.length
+        ? String(dateMentions[dateMentions.length - 1].date || '').slice(0, 10)
+        : String(state.project.readyDate || '').slice(0, 10);
+
+    if (!date && /(?:в\s+этот\s+же\s+день|того\s+же\s+дня|в\s+тот\s+же\s+день)/i.test(readinessClause)) {
+        date = String(state.project.dateStart || state.project.dateEnd || '').slice(0, 10);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+
+    if (state.project.dateStart && typeof alignDateYearToAnchor === 'function') {
+        date = alignDateYearToAnchor(date, state.project.dateStart);
+    }
+    state.project.readyDate = `${date} ${time}`;
+    state.project.readyDateTimeRange = null;
+    state.project.readyDateApproximate = /(?:около|примерно|приблизительно|ориентировочно|где-то|где то)/i.test(readinessClause);
+    state.confirmationStatus = state.confirmationStatus || {};
+    state.confirmationStatus.readyDate = state.project.readyDateApproximate ? 'tentative' : 'confirmed';
+    if (state.deferredFields) delete state.deferredFields.readyDate;
+    return true;
+}
+
 function applyDirectContextualAnswers(state, text, expectedField = null) {
     const value = String(text || '').trim();
     const lower = value.toLowerCase().replace(/ё/g, 'е');
@@ -2237,6 +2274,17 @@ function isProjectorRequestInLedContext(text, state = null, expectedField = null
     return alternativeLanguage && (ledAlreadySelected || ledFieldExpected || recentLedQuestion);
 }
 
+function hasExplicitEquipmentNeed(text) {
+    const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const mentions = getEquipmentMentions(source).mentioned;
+    if (!mentions.length) return false;
+
+    // Вопрос о возможностях MLK может содержать названия оборудования,
+    // но это ещё не означает, что клиент выбрал его для заявки.
+    // Разрешаем обновление комплекта только при явном выражении потребности.
+    return /(?:нам\s+нужн\w*|мне\s+нужн\w*|нужн\w*\s+(?:звук|свет|экран|led|сцен|подиум)|требу\w*\s+(?:звук|свет|экран|led|сцен|подиум)|хотим\s+(?:заказать|арендовать|взять)|планируем\s+(?:арендовать|заказать)|заказать\s+(?:звук|свет|экран|led|сцен|подиум)|аренд\w*\s+(?:звук|свет|экран|led|сцен|подиум)|для\s+(?:мероприятия|корпоратива).{0,80}(?:нужн\w*|требу\w*))/i.test(source);
+}
+
 function getEquipmentMentions(text) {
     const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
     const rules = {
@@ -2495,7 +2543,8 @@ function mergeProjectData(
 
     // Вопрос клиента об оборудовании не является командой изменить комплект.
     // Особенно важно это, когда ожидается уточнение после неполной просьбы о замене.
-    if (!options.isQuestionIntent && !unsupportedProjectorAlternative) {
+    const explicitEquipmentNeedInQuestion = Boolean(options.isQuestionIntent && hasExplicitEquipmentNeed(source));
+    if ((!options.isQuestionIntent || explicitEquipmentNeedInQuestion) && !unsupportedProjectorAlternative) {
         const currentEquipment = Array.isArray(p.equipment) ? p.equipment : [];
         const newEquipment = normalizeEquipment(Array.isArray(extracted.equipment) ? extracted.equipment : []);
         const mentionedTargets = equipmentUpdate.mentioned.filter(item => !equipmentUpdate.removed.includes(item));
@@ -2570,7 +2619,7 @@ function mergeProjectData(
     };
 
     for (const [category, detailFields] of Object.entries(categoryDetailFields)) {
-        if (options.isQuestionIntent || unsupportedProjectorAlternative) continue;
+        if ((options.isQuestionIntent && !explicitEquipmentNeedInQuestion) || unsupportedProjectorAlternative) continue;
         const hasFreshDetails = detailFields.some(field => {
             const value = extracted[field];
             return value !== undefined && value !== null && value !== '' &&
@@ -2926,6 +2975,14 @@ function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefin
     // extraction модель могла изменить другие поля, и такая проверка мешала
     // сохранить ответ на текущий вопрос.
     if (!field || !answer) return false;
+
+    // Исправление комплекта (например, просьба заменить LED проектором)
+    // не является ответом на вопрос об адресе. Само ограничение по проектору
+    // сохраняется mergeProjectData() в additionalInfo, а location не трогаем.
+    if (field === 'location' && isProjectorRequestInLedContext(answer, state, field)) {
+        console.log('[SALES] Rejected equipment correction for location');
+        return false;
+    }
 
     // Поля, на которые клиент отвечает кнопками: первый непонятный текстовый ответ
     // не пропускает вопрос (его просто задают снова с кнопками). Пропускаем
@@ -9494,6 +9551,7 @@ addHistory(
             // Прямой разбор дат запускаем независимо от успеха DeepSeek extraction.
             // Это сохраняет даты из текста даже при временной ошибке AI.
             applyDirectContextualAnswers(state, userText, expectedField);
+            applyExplicitReadinessDateTime(state, userText);
 
             // При уточнении только времени монтажа сохраняем ранее зафиксированную
             // календарную дату. Extraction не должен превращать 19 января в 20 января
