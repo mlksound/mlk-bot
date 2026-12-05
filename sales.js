@@ -845,8 +845,15 @@ function parseRussianDateMentions(text) {
             do { year += 1; } while (dateCandidate(year) < new Date(today.getFullYear(), today.getMonth(), today.getDate()));
         }
         const nextStart = matches[index + 1]?.index ?? value.length;
-        const tail = value.slice(match.index + match[0].length, nextStart);
-        const time = tail.match(/(?:\b(?:в|к|до)\s*)?(\d{1,2})[:.]([0-5]\d)\b/);
+        let tail = value.slice(match.index + match[0].length, nextStart);
+        // Время после упоминания другой роли (готовность/монтаж/демонтаж)
+        // нельзя приписывать предыдущей дате. Например, в «монтаж 19 января,
+        // готовность к 10:00 20 января» время 10:00 относится к готовности.
+        const timeCandidate = tail.match(/(?:\b(?:в|к|до)\s*)?(\d{1,2})[:.]([0-5]\d)\b/);
+        const roleBeforeTime = timeCandidate
+            ? /(?:готовност\w*|демонтаж\w*|демонтир\w*|разборк\w*|монтаж\w*|монтир\w*|мероприят\w*|корпоратив\w*|конференц\w*|концерт\w*|выставк\w*)/i.test(tail.slice(0, timeCandidate.index))
+            : false;
+        const time = timeCandidate && !roleBeforeTime ? timeCandidate : null;
         const isoDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         const iso = dateCandidate(year);
         if (iso.getFullYear() !== year || iso.getMonth() !== month - 1 || iso.getDate() !== day) return null;
@@ -1075,6 +1082,7 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
 
     const readinessExpected = expectedField === 'readyDate' || expectedField === 'readyDateTime';
     const hasReadyContext = readinessExpected ||
+        /готовност\w*/i.test(lower) ||
         /(?:оборудован\w*|все\s+должно\s+стоять|всё\s+должно\s+стоять|конструкц\w*).{0,100}(?:готов\w*|стоя\w*|установлен\w*|к\s*\d{1,2})/i.test(lower) ||
         /(?:должно\s+быть\s+готово|должны\s+быть\s+готовы|всё\s+должно\s+стоять|все\s+должно\s+стоять)/i.test(lower);
 
@@ -2145,6 +2153,14 @@ function normalizeExtractedData(
 // История при этом остаётся.
 //
 
+function isUnsupportedProjectorAlternative(text) {
+    const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const mentionsProjector = /проектор\w*/i.test(source);
+    const mentionsLed = /(?:\bled\b|светодиодн\w*\s+экран\w*|экран\w*|видеостен\w*)/i.test(source);
+    const expressesAlternative = /(?:вместо|замен\w*|рассмотр\w*\s+(?:вариант\s+)?проектор|проектор\w*.{0,50}(?:вместо|замен))/i.test(source);
+    return mentionsProjector && mentionsLed && expressesAlternative;
+}
+
 function getEquipmentMentions(text) {
     const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
     const rules = {
@@ -2172,10 +2188,11 @@ function getEquipmentMentions(text) {
         .filter(([, re]) => re.test(source) && !re.test(negativeText))
         .map(([key]) => key);
 
-    const replacement = /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\s+все|только\s+(?:нужн|треб|звук|свет|экран|led|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
+    const unsupportedProjectorAlternative = isUnsupportedProjectorAlternative(source);
+    const replacement = !unsupportedProjectorAlternative && /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\s+все|только\s+(?:нужн|треб|звук|свет|экран|led|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
     const clearAll = /(?:убер(?:ите|и)\s+все\s+(?:оборудован\w*|комплект\w*|позици\w*)|остав(?:ьте|ить)\s+без\s+оборудован\w*|ничего\s+из\s+оборудован\w*\s+не\s+нужно)/i.test(source);
     const cancelReplacement = /(?:остав(?:ьте|ить)\s+как\s+было|отмен(?:ите|ить)\s+(?:замену|замены)|не\s+надо\s+(?:менять|заменять)|верните\s+как\s+было)/i.test(source);
-    return { mentioned, removed, replacement, clearAll, cancelReplacement };
+    return { mentioned, removed, replacement, clearAll, cancelReplacement, unsupportedProjectorAlternative };
 }
 
 function mergeProjectData(
@@ -2233,6 +2250,7 @@ function mergeProjectData(
 
 
     const p = state.project;
+    const unsupportedProjectorAlternative = isUnsupportedProjectorAlternative(source);
 
     if (extracted.eventTypeOriginal) p.eventTypeOriginal = extracted.eventTypeOriginal;
 
@@ -2294,6 +2312,12 @@ function mergeProjectData(
 
     for (const field of fields) {
 
+        // Фраза о проекторе вместо LED — обсуждение недоступной альтернативы,
+        // а не ответ на вопрос о характеристиках LED-экрана.
+        if (unsupportedProjectorAlternative && ['ledDetails', 'ledContent', 'ledSuspension'].includes(field)) {
+            continue;
+        }
+
         if (['dateStart', 'dateEnd', 'readyDate'].includes(field) && !sourceHasExplicitDate) {
             continue;
         }
@@ -2329,7 +2353,17 @@ function mergeProjectData(
                 if (previousTime) incomingValue = `${incomingValue} ${previousTime}`;
             }
 
-            p[field] = incomingValue;
+            if (field === 'additionalInfo') {
+                const currentInfo = String(p.additionalInfo || '').trim();
+                const nextInfo = String(incomingValue || '').trim();
+                if (nextInfo && currentInfo && !currentInfo.toLowerCase().includes(nextInfo.toLowerCase())) {
+                    p.additionalInfo = `${currentInfo}; ${nextInfo}`;
+                } else if (nextInfo) {
+                    p.additionalInfo = currentInfo || nextInfo;
+                }
+            } else {
+                p[field] = incomingValue;
+            }
             if (field === 'readyDate') {
                 p.readyDateTimeRange = null;
                 if (p.readyChoice !== 'earlier') p.readyChoice = 'custom';
@@ -2354,6 +2388,16 @@ function mergeProjectData(
         state.confirmationStatus.readyDate = 'tentative';
     }
 
+    if (unsupportedProjectorAlternative) {
+        const projectorNote = 'Клиент рассматривает проектор вместо LED-экрана; проекторы не входят в услуги MLK.';
+        const currentInfo = String(p.additionalInfo || '').trim();
+        if (!currentInfo.toLowerCase().includes('рассматривает проектор вместо led-экрана')) {
+            p.additionalInfo = currentInfo ? `${currentInfo}; ${projectorNote}` : projectorNote;
+        }
+        state.confirmationStatus = state.confirmationStatus || {};
+        // Не меняем статус уже выбранного комплекта: клиент не подтвердил его замену.
+    }
+
     // Equipment отдельно
     //
     // Если оборудование пришло через свободный текст,
@@ -2371,7 +2415,7 @@ function mergeProjectData(
 
     // Вопрос клиента об оборудовании не является командой изменить комплект.
     // Особенно важно это, когда ожидается уточнение после неполной просьбы о замене.
-    if (!options.isQuestionIntent) {
+    if (!options.isQuestionIntent && !unsupportedProjectorAlternative) {
         const currentEquipment = Array.isArray(p.equipment) ? p.equipment : [];
         const newEquipment = normalizeEquipment(Array.isArray(extracted.equipment) ? extracted.equipment : []);
         const mentionedTargets = equipmentUpdate.mentioned.filter(item => !equipmentUpdate.removed.includes(item));
@@ -2446,7 +2490,7 @@ function mergeProjectData(
     };
 
     for (const [category, detailFields] of Object.entries(categoryDetailFields)) {
-        if (options.isQuestionIntent) continue;
+        if (options.isQuestionIntent || unsupportedProjectorAlternative) continue;
         const hasFreshDetails = detailFields.some(field => {
             const value = extracted[field];
             return value !== undefined && value !== null && value !== '' &&
@@ -2712,8 +2756,11 @@ function cleanDependentFields(state) {
     // --------------------------------------------------------
 
     if (
-        p.mount !== 'night'
+        p.mount !== 'night' &&
+        !/^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2}:\d{2})?$/.test(String(p.mountTime || '').trim())
     ) {
+        // Сохраняем явно указанную календарную дату монтажа даже при mount='any'.
+        // Старое значение только со временем по-прежнему очищаем, если ночной монтаж отменён.
         p.mountTime = null;
     }
 
@@ -8790,6 +8837,7 @@ addHistory(
             pendingOptional &&
             state.optional.asked === pendingOptional &&
             (['qualification', 'other'].includes(intent) ||
+                (pendingOptional === 'extra' && !looksLikeClientQuestion(userText) && !['manager_request', 'out_of_scope'].includes(intent)) ||
                 (intent === 'manager_request' && pendingOptional === 'extra') ||
                 (intent === 'question' && pendingOptional === 'contacts' && /(?:телефон|номер|у тебя|у вас|сохранен|сохранён)/i.test(userText)))
         ) {
@@ -8834,6 +8882,15 @@ addHistory(
 
                 if (explanation) deterministicAssistantText = explanation;
             }
+        }
+
+        // Проекторы не входят в услуги MLK. Не оставляем это решение на усмотрение LLM:
+        // клиент должен получить ясный ответ, а не обещание «рассмотреть проектор».
+        if (!isAction && isUnsupportedProjectorAlternative(userText)) {
+            const projectorNotice = 'Уточню важный момент: MLK не предоставляет проекторы, поэтому заменить LED-экран проектором мы не сможем. Если LED-экран вам подходит, продолжим уточнять его параметры.';
+            deterministicAssistantText = deterministicAssistantText
+                ? `${deterministicAssistantText}\n\n${projectorNotice}`
+                : projectorNotice;
         }
 
         if (
@@ -9088,7 +9145,8 @@ addHistory(
 
                 if (expectedField === 'guestCount') {
                     const guestRange = userText.match(/(?:около\s*)?(\d{1,5})\s*(?:-|–|—|до|по|или)\s*(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)?/i)
-                        || userText.match(/(?:около\s*)?(\d{1,5})\s+(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)/i);
+                        || userText.match(/(?:около\s*)?(\d{1,5})\s+(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)/i)
+                        || userText.match(/^(?:около\s*)?(\d{1,5})\s+(\d{1,5})(?:\s+(?:примерно|около|ориентировочно))?[.!]?$/i);
                     if (guestRange) {
                         state.project.guestCount = `${guestRange[1]}–${guestRange[2]}`;
                         state.confirmationStatus = state.confirmationStatus || {};
@@ -9135,7 +9193,7 @@ addHistory(
                 // Любое содержательное уточнение по LED дополняет исходное описание,
                 // а не стирает его. Размеры полезны, но не обязательны, если
                 // экран описан через сцену/расположение или решение оставлено MLK.
-                if (expectedField === 'ledDetails' && previousLedDetails) {
+                if (expectedField === 'ledDetails' && previousLedDetails && !isUnsupportedProjectorAlternative(userText)) {
                     const ledReply = userText.trim();
                     const acknowledgementOnly = /^(?:супер|отлично|хорошо|ок|окей|понятно|спасибо|да|ага|класс|замечательно)[.!\s🙏👍🙂😊]*$/i.test(ledReply) || SKIP_QUESTION_RE.test(ledReply) || /(?:написано|писал[а-я]*|говорил[а-я]*|сказал[а-я]*)\s+(?:же|уже)|я\s+же|уже\s+(?:писал|говорил|сказал)/i.test(ledReply);
                     const ledDimensions = ledReply.match(/(\d+(?:[,.]\d+)?)\s*(?:м|метр(?:а|ов)?)?\s*(?:×|х|x|на)\s*(\d+(?:[,.]\d+)?)\s*(?:м|метр(?:а|ов)?)?/i);
@@ -9272,7 +9330,8 @@ addHistory(
                     } else if (state.deferredFields) {
                         delete state.deferredFields.dateConflict;
                     }
-                } else if (!suppressControlledQuestion && !endDateCorrectionRequest && !isQuestionIntent && !skipPreserve) {
+                } else if (!suppressControlledQuestion && !endDateCorrectionRequest && !isQuestionIntent && !skipPreserve &&
+                    !(expectedField === 'ledDetails' && isUnsupportedProjectorAlternative(userText))) {
                     preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
 
@@ -9286,7 +9345,8 @@ addHistory(
                 extractionFailed = true;
 
                 // Даже при ошибке DeepSeek не возвращаем клиенту тот же вопрос.
-                if (!suppressControlledQuestion && !isQuestionIntent && !skipPreserve) {
+                if (!suppressControlledQuestion && !isQuestionIntent && !skipPreserve &&
+                    !(expectedField === 'ledDetails' && isUnsupportedProjectorAlternative(userText))) {
                     preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
             }
