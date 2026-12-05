@@ -1013,6 +1013,34 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
     if (!value) return;
 
     if (expectedField === 'readyDate' && applyRelativeReadiness(state, text)) return;
+    if (expectedField === 'readyDate' && isDeferred(state, 'readyDate') &&
+        /После переноса мероприятия/.test(String(state.deferredFields.readyDate || ''))) {
+        if (/(?:оставить|оставляем|пусть будет|как было|на прежн\w* дат\w*)/i.test(lower)) {
+            state.confirmationStatus = state.confirmationStatus || {};
+            state.confirmationStatus.readyDate = 'confirmed';
+            if (state.deferredFields) delete state.deferredFields.readyDate;
+            return;
+        }
+
+        // Если клиент выбрал перенос готовности, меняем только дату,
+        // сохраняя ранее согласованное время. При отсутствии явной даты
+        // используем новую дату мероприятия.
+        if (/(?:перенест\w*|переносим|на новую дат\w*|на дат\w* мероприяти\w*)/i.test(lower)) {
+            const dateMentions = parseRussianDateMentions(value);
+            const explicitDate = dateMentions.length
+                ? String(dateMentions[dateMentions.length - 1].date || '').slice(0, 10)
+                : '';
+            const targetDate = explicitDate || String(state.project.dateStart || '').slice(0, 10);
+            if (/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+                const previousTime = String(state.project.readyDate || '').match(/\s+(\d{1,2}:[0-5]\d)$/)?.[1] || '';
+                state.project.readyDate = `${targetDate}${previousTime ? ` ${previousTime}` : ''}`;
+                state.confirmationStatus = state.confirmationStatus || {};
+                state.confirmationStatus.readyDate = 'confirmed';
+                if (state.deferredFields) delete state.deferredFields.readyDate;
+                return;
+            }
+        }
+    }
 
     // Явное исправление продолжительности должно обновлять и уже заданный multiDay.
     // Если клиент меняет однодневное мероприятие на многодневное, старая дата
@@ -1190,6 +1218,17 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
 
     // Если клиент явно назвал дату мероприятия, она важнее порядка остальных дат.
     applyExplicitEventDates(state, text);
+
+    // Конкретная дата монтажа хранится в существующем mountTime.
+    // Не переносим её в дату мероприятия и не путаем с демонтажом.
+    const explicitMountMention = dateRoles.filter(mention => mention.role === 'mount').slice(-1)[0];
+    if (explicitMountMention && /(?<![а-яё])(?:монтаж\w*|монтир\w*|установк\w*)/i.test(lower)) {
+        state.project.mount = state.project.mount || 'any';
+        state.project.mountTime = explicitMountMention.date;
+        state.confirmationStatus = state.confirmationStatus || {};
+        state.confirmationStatus.mountTime = 'confirmed';
+        if (state.deferredFields) { delete state.deferredFields.mount; delete state.deferredFields.mountTime; }
+    }
 
     // Сохраняем монтаж за день до события и демонтаж после окончания,
     // даже если клиент сообщил это в первом длинном сообщении.
@@ -1441,12 +1480,21 @@ function extractEventNameFromText(text) {
     const keyword = source.match(/(?:фирм[аыуе]|компани[яиюе]|бренд[а-яё]*|организаци[яиюе])/i);
     if (!keyword) return null;
 
-    const rest = source.slice(keyword.index + keyword[0].length);
-    const name = rest.match(/^\s+[«"“]?([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*(?:\s+[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*)?)/);
-    if (!name) return null;
-
-    const value = name[1].trim();
-    if (/^(?:Мы|Я|Наша|Наш|Наше|Это|Она|Он|Есть|Нужно|Нужна|Нужен|Если|Как|Что|Мне|Нам)$/.test(value)) return null;
+    const rest = source.slice(keyword.index + keyword[0].length).trim();
+    // Юридическая форма и заключённое в кавычки название — единое имя компании.
+    const legalQuoted = rest.match(/^(ООО|ОАО|ЗАО|ОДО|ЧУП|УП|ИП)\s*[«"“]([^»"”]{2,100})[»"”]/i);
+    const legalPlain = rest.match(/^(ООО|ОАО|ЗАО|ОДО|ЧУП|УП|ИП)\s+([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*(?:\s+[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*){0,4})/i);
+    const quoted = rest.match(/^[«"“]([^»"”]{2,100})[»"”]/);
+    const plain = rest.match(/^([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*(?:\s+[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]*){0,4})/);
+    let value = legalQuoted
+        ? `${legalQuoted[1].toUpperCase()} «${legalQuoted[2].trim()}»`
+        : legalPlain
+            ? `${legalPlain[1].toUpperCase()} ${legalPlain[2].trim()}`
+            : quoted
+            ? quoted[1].trim()
+            : plain?.[1]?.trim();
+    if (!value || /^(?:ООО|ОАО|ЗАО|ОДО|ЧУП|УП|ИП)$/i.test(value)) return null;
+    if (/^(?:Мы|Я|Наша|Наш|Наше|Это|Она|Он|Есть|Нужно|Нужна|Нужен|Если|Как|Что|Мне|Нам)$/i.test(value)) return null;
     return value;
 }
 
@@ -1687,6 +1735,9 @@ function normalizeExtractedData(
         } else if (typeof p.guestCount === 'string' && /\d+\s*(?:[–—-]|до|или)\s*\d+/i.test(p.guestCount)) {
             // Диапазон гостей нельзя сводить к одному числу при сохранении состояния.
             data.guestCount = String(p.guestCount).trim().replace(/\s*(?:до|или|[–—-])\s*/gi, '–');
+        } else if (typeof p.guestCount === 'string' && /\d+\s+\d+\s*(?:человек\w*|гост\w*|участник\w*)/i.test(p.guestCount)) {
+            const range = p.guestCount.match(/(\d+)\s+(\d+)/);
+            data.guestCount = `${range[1]}–${range[2]}`;
         } else {
             const number =
                 normalizeNumber(
@@ -2137,6 +2188,8 @@ function mergeProjectData(
     if (!extracted) return;
     if (!state.confirmationStatus) state.confirmationStatus = {};
     const source = String(sourceText || '');
+    const previousEventDate = String(state.project?.dateStart || '').slice(0, 10);
+    const previousReadyDate = String(state.project?.readyDate || '').slice(0, 10);
     const hasUncertainty = /\b(?:возможно|наверное|вероятно|скорее всего|предварительно|примерно|ориентировочно|не уверен(?:а)?|не точно|пока не решили|пока не определили|может быть)\b/i.test(source);
     const fieldContext = {
         eventType: /мероприят|концерт|выставк|корпоратив|конференц|фестивал|формат/i,
@@ -2170,7 +2223,12 @@ function mergeProjectData(
         state.client.name = extracted.client.name;
     }
     if (extracted.client && extracted.client.company) {
-        state.client.company = extracted.client.company;
+        const incomingCompany = String(extracted.client.company).trim();
+        const currentCompany = String(state.client.company || '').trim();
+        const isBareLegalForm = /^(?:ООО|ОАО|ЗАО|ОДО|ЧУП|УП|ИП)$/i.test(incomingCompany);
+        if (incomingCompany && !(isBareLegalForm && currentCompany.length > incomingCompany.length)) {
+            state.client.company = incomingCompany;
+        }
     }
 
 
@@ -2284,6 +2342,17 @@ function mergeProjectData(
         }
     }
 
+
+    // Если мероприятие перенесли, а готовность была назначена на прежнюю дату
+    // мероприятия, не переносим её автоматически: оставляем значение и просим подтвердить.
+    const currentEventDate = String(p.dateStart || '').slice(0, 10);
+    if (previousEventDate && currentEventDate && previousEventDate !== currentEventDate &&
+        previousReadyDate && previousReadyDate === previousEventDate) {
+        state.deferredFields = state.deferredFields || {};
+        state.deferredFields.readyDate = `После переноса мероприятия с ${previousEventDate} на ${currentEventDate} нужно подтвердить готовность: оставить ${previousReadyDate} или перенести на ${currentEventDate}`;
+        state.confirmationStatus = state.confirmationStatus || {};
+        state.confirmationStatus.readyDate = 'tentative';
+    }
 
     // Equipment отдельно
     //
@@ -3185,6 +3254,11 @@ if (
         return missing;
     }
 
+    if (isDeferred(evaluationState, 'readyDate') && /После переноса мероприятия/.test(String(evaluationState.deferredFields.readyDate || ''))) {
+        missing.push({ field: 'readyDate', action: 'confirm_ready_date_after_event_move' });
+        return missing;
+    }
+
     if (!hasDateOrDateTime(p.readyDate)) {
         missing.push({
             field: 'readyDate',
@@ -3850,6 +3924,10 @@ function getNextAction(state) {
     }
 
 
+    if (first.action === 'confirm_ready_date_after_event_move') {
+        return { type: 'text_question', field: 'readyDate' };
+    }
+
     if (
         first.action ===
         'ask_ready_date'
@@ -4426,6 +4504,7 @@ specialConditions — особые условия:
   подавлять извлечение фактов.
 - Не записывай в поля текст вопроса клиента.
 - additionalInfo — только дополнительные пожелания и особые условия клиента. Не пересказывай сюда основной запрос, уже отражённый в полях заявки. Сюда также записывай отдельные компоненты из парка MLK (например, дым-машину), только если клиент явно попросил включить их в коммерческое предложение. Вопрос о наличии/характеристиках компонента без просьбы добавить его в предложение не записывай. Такие компоненты не являются отдельными категориями аренды и не входят в project.equipment или project.additionalPeriods. Сохраняй ранее указанные пожелания, если клиент их не отменял и не заменял.
+- Если клиент предлагает проектор вместо LED-экрана или рассматривает проектор как вариант, НЕ добавляй проектор в project.equipment и НЕ удаляй уже выбранный LED. Проекторы не входят в услуги MLK. Сохрани сам факт такого пожелания/рассмотрения в project.additionalInfo, чтобы менеджер видел контекст; не представляй проектор как доступную услугу.
 - eventName — только собственное название мероприятия/проекта, если клиент его явно назвал.
   Название компании, организации или бренда записывай только в client.company. Не дублируй компанию в eventName.
 `;
@@ -4805,6 +4884,9 @@ function buildControlledQuestion(
             return 'Выберите дату окончания мероприятия.';
 
         case 'readyDate':
+            if (isDeferred(state, 'readyDate') && /После переноса мероприятия/.test(String(state.deferredFields.readyDate || ''))) {
+                return `Вы перенесли мероприятие на ${formatDateForQuestion(state.project.dateStart) || state.project.dateStart}. Ранее готовность оборудования была указана на ${formatDateForQuestion(state.project.readyDate) || state.project.readyDate}. Оставить готовность на прежнюю дату или перенести её на новую дату мероприятия?`;
+            }
             if (isDeferred(state, 'readyDate') && /позже начала мероприятия|начинается .*нужно уточнить дату и время готовности/i.test(String(state.deferredFields.readyDate || ''))) {
                 return `Дата готовности оборудования (${String(state.deferredFields.readyDate).match(/Указана готовность ([^,]+)/i)?.[1] || 'указанная ранее'}) позже начала мероприятия (${formatDateForQuestion(state.project.dateStart) || state.project.dateStart}). Оборудование должно быть готово до начала. Уточните, пожалуйста, правильную дату и время готовности.`;
             }
@@ -5791,7 +5873,7 @@ function buildManagerSummary(
     ) {
 
         lines.push(
-            `Время монтажа: ${
+            `Дата и время монтажа: ${
                 p.mountTime
             }`
         );
@@ -5927,6 +6009,9 @@ function buildClientSummary(
 
     lines.push('');
 
+    if (state.client.company) {
+        lines.push(`• Компания: ${displayProjectValue(state.client.company)}`);
+    }
 
     lines.push(
         `• Формат: ${formatEventForSummary(p)}`
@@ -6262,7 +6347,7 @@ function buildClientSummary(
     ) {
 
         lines.push(
-            `• Время монтажа: ${p.mountTime}`
+            `• Дата и время монтажа: ${p.mountTime}`
         );
     }
 
@@ -9002,11 +9087,12 @@ addHistory(
                 );
 
                 if (expectedField === 'guestCount') {
-                    const guestRange = userText.match(/(?:около\s*)?(\d{1,5})\s*(?:-|–|—|до|по|или)\s*(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)?/i);
+                    const guestRange = userText.match(/(?:около\s*)?(\d{1,5})\s*(?:-|–|—|до|по|или)\s*(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)?/i)
+                        || userText.match(/(?:около\s*)?(\d{1,5})\s+(\d{1,5})\s*(?:человек\w*|гост\w*|участник\w*)/i);
                     if (guestRange) {
                         state.project.guestCount = `${guestRange[1]}–${guestRange[2]}`;
                         state.confirmationStatus = state.confirmationStatus || {};
-                        state.confirmationStatus.guestCount = /или/i.test(userText) ? 'tentative' : 'confirmed';
+                        state.confirmationStatus.guestCount = /(?:или|примерно|около|ориентировочно)/i.test(userText) ? 'tentative' : 'confirmed';
                     }
                 }
 
@@ -9208,6 +9294,19 @@ addHistory(
             // Прямой разбор дат запускаем независимо от успеха DeepSeek extraction.
             // Это сохраняет даты из текста даже при временной ошибке AI.
             applyDirectContextualAnswers(state, userText, expectedField);
+
+            // Дополнительная проверка после прямого разбора текста: дата мероприятия
+            // могла измениться не через extraction, а через applyExplicitEventDates.
+            const eventDateAfterDirectParse = String(state.project.dateStart || '').slice(0, 10);
+            const readyDateBeforeMessage = String(datesBefore.readyDate || '').slice(0, 10);
+            if (datesBefore.dateStart && eventDateAfterDirectParse &&
+                String(datesBefore.dateStart).slice(0, 10) !== eventDateAfterDirectParse &&
+                readyDateBeforeMessage && readyDateBeforeMessage === String(datesBefore.dateStart).slice(0, 10)) {
+                state.deferredFields = state.deferredFields || {};
+                state.deferredFields.readyDate = `После переноса мероприятия с ${String(datesBefore.dateStart).slice(0, 10)} на ${eventDateAfterDirectParse} нужно подтвердить готовность: оставить ${readyDateBeforeMessage} или перенести на ${eventDateAfterDirectParse}`;
+                state.confirmationStatus = state.confirmationStatus || {};
+                state.confirmationStatus.readyDate = 'tentative';
+            }
 
             // При исправлении даты начала без нового времени сохраняем время,
             // которое было подтверждено до временного/ошибочного исправления.
