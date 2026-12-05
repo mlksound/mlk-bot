@@ -800,7 +800,7 @@ function parseRussianDateRange(text) {
         декабря: 12, декабрь: 12, декабре: 12
     };
     const monthPattern = Object.keys(months).join('|');
-    const re = new RegExp('(?:с|с\\s*)\\s*(\\d{1,2})\\s+(' + monthPattern + ')(?:\\s+(\\d{4}))?\\s+(?:по|до|—|-)\\s*(\\d{1,2})(?:\\s+(' + monthPattern + '))?(?:\\s+(\\d{4}))?', 'i');
+    const re = new RegExp('(?:с)\\s*(\\d{1,2})\\s+(' + monthPattern + ')(?:\\s+(\\d{4}))?(?:\\s+(?:с\\s*)?\\d{1,2}(?:[:.]\\d{2})?)?\\s+(?:по|до|—|-)\\s*(\\d{1,2})(?:\\s+(' + monthPattern + '))?(?:\\s+(\\d{4}))?', 'i');
     const m = value.match(re);
     if (!m) return null;
     const startDay = Number(m[1]);
@@ -836,7 +836,7 @@ function parseRussianDateMentions(text) {
     const regex = new RegExp('\\b(\\d{1,2})\\s*(' + monthPattern + ')(?:\\s+(\\d{4}))?', 'gi');
     const matches = [...value.matchAll(regex)];
     const today = getMinskDateOnly();
-    return matches.map((match, index) => {
+    const parsedMentions = matches.map((match, index) => {
         const day = Number(match[1]);
         const month = months[match[2]];
         let year = Number(match[3] || today.getFullYear());
@@ -859,6 +859,17 @@ function parseRussianDateMentions(text) {
         if (iso.getFullYear() !== year || iso.getMonth() !== month - 1 || iso.getDate() !== day) return null;
         return { date: `${isoDate}${time ? ` ${String(Number(time[1])).padStart(2, '0')}:${time[2]}` : ''}`, index: match.index };
     }).filter(Boolean);
+
+    const eventRange = parseRussianDateRange(value);
+    if (eventRange) {
+        for (const mention of parsedMentions) {
+            const role = getDateMentionRole(value, mention);
+            if (role === 'mount' || role === 'demount' || role === 'ready') {
+                mention.date = alignDateYearToAnchor(mention.date, eventRange.start);
+            }
+        }
+    }
+    return parsedMentions;
 }
 
 
@@ -871,7 +882,7 @@ function getDateMentionRole(text, mention) {
     // Не допускаем совпадения «монтаж» внутри слова «демонтаж».
     const mountWords = /(?<![а-яё])(?:монтаж\w*|монтир\w*|установк\w*|сборк\w*)/i;
     const demountWords = /(?:демонтаж\w*|демонтир\w*|разборк\w*|сняти\w*)/i;
-    const readyWords = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|готов\w*.{0,35}оборудован\w*)/i;
+    const readyWords = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|готов\w*.{0,35}оборудован\w*|все\s+должно\s+стоять|все\s+должно\s+быть\s+установлен\w*|должно\s+стоять|должно\s+быть\s+готов\w*|должно\s+быть\s+установлен\w*)/i;
 
     const left = Math.max(
         value.lastIndexOf('.', mention.index - 1),
@@ -927,28 +938,61 @@ function getDateMentionRole(text, mention) {
 // Определяет даты именно мероприятия, не путая их с монтажом,
 // готовностью оборудования и демонтажом. Это важно, когда клиент
 // перечисляет несколько разных дат в одном сообщении.
+function alignDateYearToAnchor(dateValue, anchorDate) {
+    const date = String(dateValue || '').match(/^(\d{4})-(\d{2})-(\d{2})(.*)$/);
+    const anchor = String(anchorDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!date || !anchor) return dateValue;
+
+    const year = Number(date[1]);
+    const month = Number(date[2]);
+    const day = Number(date[3]);
+    const anchorYear = Number(anchor[1]);
+    const candidates = [anchorYear - 1, anchorYear, anchorYear + 1]
+        .filter(candidate => candidate >= 2000 && candidate <= 2100)
+        .map(candidate => ({
+            year: candidate,
+            distance: Math.abs(new Date(candidate, month - 1, day).getTime() -
+                new Date(anchorYear, Number(anchor[2]) - 1, Number(anchor[3])).getTime())
+        }))
+        .sort((a, b) => a.distance - b.distance);
+
+    const selectedYear = candidates[0]?.year ?? year;
+    return `${selectedYear}-${date[2]}-${date[3]}${date[4] || ''}`;
+}
+
 function extractExplicitEventDates(text) {
     const value = String(text || '').toLowerCase().replace(/ё/g, 'е');
     const mentions = parseRussianDateMentions(value);
     if (!mentions.length) return null;
 
     const eventWords = /(?:мероприят\w*|корпоратив\w*|конференц\w*|концерт\w*|выставк\w*|фестивал\w*|форум\w*|презентац\w*|свадьб\w*|турнир\w*|матч\w*|событи\w*)/i;
-
+    const explicitRange = parseRussianDateRange(value);
     const eventDates = [];
     const otherProcessDates = [];
+
     for (const mention of mentions) {
         const role = getDateMentionRole(value, mention);
         if (role === 'event') {
             eventDates.push(mention.date.slice(0, 10));
         } else if (role === 'mount' || role === 'demount' || role === 'ready') {
-            otherProcessDates.push(mention.date.slice(0, 10));
-        } else if (!role && eventWords.test(after)) {
-            // Поддержка порядка «15 сентября — корпоративное мероприятие».
-            eventDates.push(mention.date.slice(0, 10));
+            const aligned = explicitRange
+                ? alignDateYearToAnchor(mention.date, explicitRange.start)
+                : mention.date;
+            otherProcessDates.push(aligned.slice(0, 10));
         }
     }
 
-    // Явный диапазон дат, относящийся к мероприятию.
+    // Явный диапазон «с 5 декабря ... до 8 декабря» относится к периоду проекта,
+    // даже если клиент не употребил слово «мероприятие».
+    if (explicitRange) {
+        return {
+            start: explicitRange.start,
+            end: explicitRange.end,
+            multiDay: explicitRange.start !== explicitRange.end,
+            otherProcessDates: [...new Set(otherProcessDates)]
+        };
+    }
+
     const eventSentences = value.split(/[.!?;\n]+/).filter(sentence => eventWords.test(sentence));
     for (const sentence of eventSentences) {
         const range = parseRussianDateRange(sentence);
@@ -956,7 +1000,8 @@ function extractExplicitEventDates(text) {
             return {
                 start: range.start,
                 end: range.end,
-                multiDay: range.start !== range.end
+                multiDay: range.start !== range.end,
+                otherProcessDates: [...new Set(otherProcessDates)]
             };
         }
     }
@@ -2171,9 +2216,11 @@ function getEquipmentMentions(text) {
     };
     const categoryAlternation = Object.values(rules).map(rule => rule.source).join('|');
     const negativePatterns = [
-        new RegExp(`(?:^|[\\s,;])(?:без|убрать|уберите|исключить|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
+        new RegExp(`(?:^|[\\s,;])(?:без|убрать|убери|уберите|исключить|исключи|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
         new RegExp(`(?:^|[\\s,;])не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)\\s+(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
         new RegExp(`(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:${categoryAlternation})[а-яё]*)*\\s+не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)(?=$|[\\s,;.!?])`, 'gi'),
+        // Разговорные исправления после категории: «звук убери», «и звук не надо».
+        new RegExp(`(?:${categoryAlternation})[а-яё]*(?:\\s+(?:убери|убрать|уберите|исключи|исключить|исключите|не\\s+(?:надо|нужен|нужна|нужно|нужны)))+(?=$|[\\s,;.!?])`, 'gi'),
         // В конструкциях «вместо звука нужен свет» и «замените звук на свет»
         // первая категория является удаляемой, последующие — новым комплектом.
         new RegExp(`(?:^|[\\s,;])(?:вместо|замен(?:ить|яем|ите))\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*`, 'gi')
@@ -2888,6 +2935,18 @@ function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefin
         state.confirmationStatus = state.confirmationStatus || {};
         state.confirmationStatus[field] = 'tentative';
         return true;
+    }
+
+    // Ответ на вопрос об адресе нельзя сохранять как адрес, если по смыслу
+    // это дата/время готовности, монтажа или мероприятия. Такой fallback
+    // ранее записывал целиком фразу «готовность к 10:00 20 января» в location.
+    if (field === 'location' && (
+        /(?:готовност\w*|готово\s+к|монтаж\w*|монтир\w*|демонтаж\w*|мероприят\w*|начал\w*|окончан\w*)/i.test(answer) ||
+        /\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b/.test(answer) ||
+        /\b\d{1,2}\s*(?:январ[а-яё]*|феврал[а-яё]*|март[а-яё]*|апрел[а-яё]*|ма[йяею][а-яё]*|июн[а-яё]*|июл[а-яё]*|август[а-яё]*|сентябр[а-яё]*|октябр[а-яё]*|ноябр[а-яё]*|декабр[а-яё]*)/i.test(answer)
+    )) {
+        console.log('[SALES] Rejected non-location answer for location');
+        return false;
     }
 
     const deferredFields = new Set([
@@ -6958,7 +7017,9 @@ async function processStart(
     const savedClientName =
         clientName || existing.client?.name || '';
     const savedClientContacts = existing.client?.contacts || '';
-    const clientCompany = existing.client?.company || '';
+    // Компания относится к конкретному проекту и при полном перезапуске очищается;
+    // имя клиента и контакты сохраняем как постоянные данные клиента.
+    const clientCompany = '';
 
     const state =
         resetSalesClient(
@@ -7652,6 +7713,7 @@ function inferCorrectionField(state, text) {
     if (/(?:размер\w*.{0,20}лифт|лифт.{0,35}\d+\s*(?:м|метр)?\s*(?:×|х|x|на)\s*\d+)/i.test(value)) return 'liftDimensions';
     if (/\bлифт\b|грузов\s+лифт|пассажирск\s+лифт|по лестниц/i.test(value)) return 'lift';
     if (/демонтаж|демонтир|сняти\w*/i.test(value)) return 'demount';
+    if (/(?:время|дата)\s+монтаж\w*|монтаж\w*.{0,20}время/i.test(value)) return 'mountTime';
     if (/монтаж|монтир|установк\w*/i.test(value)) return 'mount';
     if (/led|светодиодн\w* экран|\bэкран\b|пиксел/i.test(value)) return 'ledDetails';
     if (/\b(?:гост\w*|человек\w*|участник\w*)\b/i.test(value)) return 'guestCount';
@@ -8007,10 +8069,10 @@ const CONFIRM_RE = /^(?:да[,.\s]*)?(?:подтвержда[а-яё]*|подт�
 const EDIT_RE = /^(?:да[,.\s]*)?(?:исправить|исправлю|исправляем|изменить|поменять|поправить|редактировать|внести\s+правки|внести\s+изменения|нужно\s+(?:исправить|изменить|поправить)|хочу\s+(?:исправить|изменить|поправить|поменять|внести\s+изменения|внести\s+правки))[\s.!?]*$/i;
 
 // Просьба создать новую заявку или начать сначала: пока поддерживается одна заявка на клиента, поэтому запрашиваем подтверждение перезапуска.
-const NEW_APPLICATION_RE = /(?:нов(?:ую|ая)\s+заявк|ещ[её]\s+одн[ауе]?\s+заявк|другую\s+заявк|созда(?:ть|дим)\s+(?:новую|другую|ещ[её]\s+одну)\s+заявк|оформ(?:ить|им)\s+(?:новую|другую|ещ[её]\s+одну)\s+заявк)/i;
+const NEW_APPLICATION_RE = /(?:нов(?:ую|ая)\s+заявк|ещ[её]\s+одн[ауе]?\s+заявк|другую\s+заявк|созда(?:ть|дим)\s+(?:новую|другую|ещ[её]\s+одну)\s+заявк|оформ(?:ить|им)\s+(?:новую|другую|ещ[её]\s+одну)\s+заявк|нов(?:ый|ого)\s+проект|друг(?:ой|ого)\s+проект)/i;
 
 // Клиент просит именно перезапустить/сбросить текущую заявку.
-const RESTART_RE = /(?:начать\s+(?:всё\s+|все\s+)?заново|начни(?:те)?\s+заново|начинай(?:те)?\s+заново|начинаем\s+заново|начать\s+с\s+(?:самого\s+начала|нуля)|давай(?:те)?\s+(?:вообще\s+)?(?:с\s+самого\s+начала|сначала|заново)|давайте\s+начн[её]м\s+(?:сначала|заново))/i;
+const RESTART_RE = /(?:начать\s+(?:всё\s+|все\s+)?заново|начни(?:те)?\s+заново|начинай(?:те)?\s+заново|начинаем\s+заново|полностью\s+заново|мне\s+надо\s+(?:всё\s+)?заново|начать\s+с\s+(?:самого\s+начала|нуля)|давай(?:те)?\s+(?:вообще\s+)?(?:начн[её]м\s+)?(?:с\s+самого\s+начала|сначала|заново)|давайте\s+начн[её]м\s+(?:сначала|заново))/i;
 
 // Ответ на вопрос «продолжить или начать заново?»: здесь можно трактовать шире.
 const RESTART_ANSWER_RE = /(?<![а-яё])(?:нов[а-яё]*|заново|сначала|с\s+самого\s+начала|с\s+нуля|сброс[а-яё]*|очисти[а-яё]*)/i;
@@ -8042,6 +8104,7 @@ function hasApplicationProgress(state) {
     const p = state && state.project;
     if (!p) return false;
     return Boolean(
+        state.confirmation?.status === 'confirmed' ||
         p.eventType ||
         (Array.isArray(p.equipment) && p.equipment.length) ||
         p.dateStart ||
@@ -8910,7 +8973,8 @@ addHistory(
             const datesBefore = {
                 dateStart: state.project.dateStart,
                 dateEnd: state.project.dateEnd,
-                readyDate: state.project.readyDate
+                readyDate: state.project.readyDate,
+                mountTime: state.project.mountTime
             };
 
             try {
@@ -9354,6 +9418,20 @@ addHistory(
             // Прямой разбор дат запускаем независимо от успеха DeepSeek extraction.
             // Это сохраняет даты из текста даже при временной ошибке AI.
             applyDirectContextualAnswers(state, userText, expectedField);
+
+            // При уточнении только времени монтажа сохраняем ранее зафиксированную
+            // календарную дату. Extraction не должен превращать 19 января в 20 января
+            // только потому, что клиент написал «время монтажа в 10:00».
+            if (expectedField === 'mountTime' && !parseRussianDateMentions(userText).length) {
+                const previousMountDate = String(datesBefore.mountTime || '').match(/^(\d{4}-\d{2}-\d{2})/)?.[1];
+                const directMountTime = parseTimeAnswer(userText);
+                if (previousMountDate && directMountTime) {
+                    state.project.mountTime = `${previousMountDate} ${directMountTime}`;
+                    state.confirmationStatus = state.confirmationStatus || {};
+                    state.confirmationStatus.mountTime = 'confirmed';
+                    if (state.deferredFields) delete state.deferredFields.mountTime;
+                }
+            }
 
             // Дополнительная проверка после прямого разбора текста: дата мероприятия
             // могла измениться не через extraction, а через applyExplicitEventDates.
