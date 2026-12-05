@@ -2206,6 +2206,37 @@ function isUnsupportedProjectorAlternative(text) {
     return mentionsProjector && mentionsLed && expressesAlternative;
 }
 
+// Проектор может упоминаться в нескольких последовательных сообщениях:
+// «замените на проектор», затем «экран тогда не нужен, если привезёте проектор».
+// Считаем это обсуждением альтернативы, если LED уже есть в заявке или
+// предыдущий вопрос Дмитрия касался LED. Это НЕ команда удалить LED.
+function isExplicitLedRemovalRequest(text) {
+    const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    const imperative = /(?:убер\w*|удал\w*|исключ\w*).{0,35}(?:led|экран\w*|видеостен\w*)|(?:led|экран\w*|видеостен\w*).{0,25}(?:убер\w*|удал\w*|исключ\w*)/i.test(source);
+    if (imperative) return true;
+    const saysNotNeeded = /(?:экран\w*|led|видеостен\w*).{0,25}(?:не\s+(?:нужен|нужно|надо|требуется))|(?:не\s+(?:нужен|нужно|надо|требуется)).{0,25}(?:экран\w*|led|видеостен\w*)/i.test(source);
+    const conditionalProjector = /если.{0,60}проектор\w*/i.test(source);
+    return saysNotNeeded && !conditionalProjector;
+}
+
+function isProjectorRequestInLedContext(text, state = null, expectedField = null) {
+    const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
+    if (!/проектор\w*/i.test(source) || isExplicitLedRemovalRequest(source)) return false;
+    if (isUnsupportedProjectorAlternative(source)) return true;
+
+    const equipment = Array.isArray(state?.project?.equipment) ? state.project.equipment : [];
+    const ledAlreadySelected = equipment.includes('led');
+    const ledFieldExpected = ['ledDetails', 'ledContent', 'ledSuspension'].includes(expectedField);
+    const recentHistory = (state?.history || []).slice(-8)
+        .filter(item => item?.role === 'assistant')
+        .map(item => String(item.text || item.content || ''))
+        .join(' ');
+    const recentLedQuestion = /(?:led|экран|видеостен)/i.test(recentHistory);
+    const alternativeLanguage = /(?:вместо|замен\w*|если\s+(?:вы\s*)?(?:привез\w*|предостав\w*)|тогда\s+не\s+нужен|не\s+надо)/i.test(source);
+
+    return alternativeLanguage && (ledAlreadySelected || ledFieldExpected || recentLedQuestion);
+}
+
 function getEquipmentMentions(text) {
     const source = String(text || '').toLowerCase().replace(/ё/g, 'е');
     const rules = {
@@ -2216,6 +2247,8 @@ function getEquipmentMentions(text) {
     };
     const categoryAlternation = Object.values(rules).map(rule => rule.source).join('|');
     const negativePatterns = [
+        // Отдельно учитываем написания «LED-экран» и «LED экран» при явном удалении.
+        /(?:^|[\s,;])(?:убрать|убери|уберите|удалить|удали|удалите|исключить|исключи|исключите)\s+(?:этот\s+)?(?:led[\s-]*экран|экран|видеостен[а-яё]*)/gi,
         new RegExp(`(?:^|[\\s,;])(?:без|убрать|убери|уберите|исключить|исключи|исключите)\\s+(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этого\\s+|этой\\s+|эту\\s+|этот\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
         new RegExp(`(?:^|[\\s,;])не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)\\s+(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:этот\\s+|эта\\s+|это\\s+|эти\\s+)?(?:${categoryAlternation})[а-яё]*)*`, 'gi'),
         new RegExp(`(?:${categoryAlternation})[а-яё]*(?:\\s*(?:и|,|а\\s+также)\\s*(?:${categoryAlternation})[а-яё]*)*\\s+не\\s+(?:нужен|нужна|нужно|нужны|требуется|требуются|надо)(?=$|[\\s,;.!?])`, 'gi'),
@@ -2235,7 +2268,7 @@ function getEquipmentMentions(text) {
         .filter(([, re]) => re.test(source) && !re.test(negativeText))
         .map(([key]) => key);
 
-    const unsupportedProjectorAlternative = isUnsupportedProjectorAlternative(source);
+    const unsupportedProjectorAlternative = /проектор\w*/i.test(source) && /(?:\bled\b|светодиодн\w*\s+экран\w*|экран\w*|видеостен\w*)/i.test(source) && /(?:вместо|замен\w*|рассмотр\w*\s+(?:вариант\s+)?проектор|проектор\w*.{0,50}(?:вместо|замен))/i.test(source);
     const replacement = !unsupportedProjectorAlternative && /(?:вместо|замен(?:ить|яем|ите)|убер(?:ите|и)\s+все|только\s+(?:нужн|треб|звук|свет|экран|led|сцен|подиум|конструкц)|остав(?:ьте|ить|им)\s+только)/i.test(source);
     const clearAll = /(?:убер(?:ите|и)\s+все\s+(?:оборудован\w*|комплект\w*|позици\w*)|остав(?:ьте|ить)\s+без\s+оборудован\w*|ничего\s+из\s+оборудован\w*\s+не\s+нужно)/i.test(source);
     const cancelReplacement = /(?:остав(?:ьте|ить)\s+как\s+было|отмен(?:ите|ить)\s+(?:замену|замены)|не\s+надо\s+(?:менять|заменять)|верните\s+как\s+было)/i.test(source);
@@ -2297,7 +2330,7 @@ function mergeProjectData(
 
 
     const p = state.project;
-    const unsupportedProjectorAlternative = isUnsupportedProjectorAlternative(source);
+    const unsupportedProjectorAlternative = isProjectorRequestInLedContext(source, state);
 
     if (extracted.eventTypeOriginal) p.eventTypeOriginal = extracted.eventTypeOriginal;
 
@@ -2937,11 +2970,39 @@ function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefin
         return true;
     }
 
+    // Если из-за состояния воронки ожидаемым полем ошибочно оказался location,
+    // но последнее сообщение Дмитрия спрашивало именно о готовности оборудования,
+    // короткий ответ «к 10:00» всё равно относится к readyDate, а не к адресу.
+    if (field === 'location') {
+        const lastAssistantPrompt = [...(state.history || [])].reverse()
+            .find(item => item?.role === 'assistant');
+        const askedAboutReadiness = /(?:готовност\w*|оборудован\w*.{0,35}готов\w*|должно\s+быть\s+готов\w*)/i
+            .test(String(lastAssistantPrompt?.text || lastAssistantPrompt?.content || ''));
+        if (askedAboutReadiness && !/(?:готовност\w*|монтаж\w*|демонтаж\w*|мероприят\w*)/i.test(answer)) {
+            const timeOnly = parseTimeAnswer(answer);
+            if (timeOnly) {
+                const existingReadyDate = String(state.project?.readyDate || '').match(/^(\d{4}-\d{2}-\d{2})/)?.[1];
+                if (existingReadyDate) {
+                    state.project.readyDate = `${existingReadyDate} ${timeOnly}`;
+                    state.confirmationStatus = state.confirmationStatus || {};
+                    state.confirmationStatus.readyDate = 'confirmed';
+                    if (state.deferredFields) delete state.deferredFields.readyDate;
+                } else {
+                    deferField(state, 'readyDate', `Клиент ответил о времени готовности: ${answer}. Нужно уточнить дату готовности.`);
+                    state.confirmationStatus = state.confirmationStatus || {};
+                    state.confirmationStatus.readyDate = 'tentative';
+                }
+                console.log('[SALES] Routed time-only readiness answer away from location');
+                return true;
+            }
+        }
+    }
+
     // Ответ на вопрос об адресе нельзя сохранять как адрес, если по смыслу
     // это дата/время готовности, монтажа или мероприятия. Такой fallback
     // ранее записывал целиком фразу «готовность к 10:00 20 января» в location.
     if (field === 'location' && (
-        /(?:готовност\w*|готово\s+к|монтаж\w*|монтир\w*|демонтаж\w*|мероприят\w*|начал\w*|окончан\w*)/i.test(answer) ||
+        /(?:готовност\w*|готов\w*\s+оборудован\w*|оборудован\w*.{0,20}готов\w*|готово\s+к|монтаж\w*|монтир\w*|демонтаж\w*|мероприят\w*|начал\w*|окончан\w*)/i.test(answer) ||
         /\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b/.test(answer) ||
         /\b\d{1,2}\s*(?:январ[а-яё]*|феврал[а-яё]*|март[а-яё]*|апрел[а-яё]*|ма[йяею][а-яё]*|июн[а-яё]*|июл[а-яё]*|август[а-яё]*|сентябр[а-яё]*|октябр[а-яё]*|ноябр[а-яё]*|декабр[а-яё]*)/i.test(answer)
     )) {
@@ -8703,6 +8764,7 @@ addHistory(
         let ambiguousEndDateRequest = false;
         let liftDimensionsLaterRequest = false;
         let deterministicAssistantText = '';
+        let projectorAlternativeNotice = false;
         let extractionFailed = false;
         let optionalHandled = false;
         let skipPreserve = false;
@@ -8949,7 +9011,8 @@ addHistory(
 
         // Проекторы не входят в услуги MLK. Не оставляем это решение на усмотрение LLM:
         // клиент должен получить ясный ответ, а не обещание «рассмотреть проектор».
-        if (!isAction && isUnsupportedProjectorAlternative(userText)) {
+        if (!isAction && isProjectorRequestInLedContext(userText, state, calculateMissing(state)[0]?.field || null)) {
+            projectorAlternativeNotice = true;
             const projectorNotice = 'Уточню важный момент: MLK не предоставляет проекторы, поэтому заменить LED-экран проектором мы не сможем. Если LED-экран вам подходит, продолжим уточнять его параметры.';
             deterministicAssistantText = deterministicAssistantText
                 ? `${deterministicAssistantText}\n\n${projectorNotice}`
@@ -9013,6 +9076,19 @@ addHistory(
                             editBlock: state.confirmation.editBlock
                         }
                     );
+
+                const projectorAlternativeInContext = isProjectorRequestInLedContext(userText, state, expectedField);
+                if (projectorAlternativeInContext) {
+                    projectorAlternativeNotice = true;
+                    // Упоминание проектора не должно ни добавлять несуществующую
+                    // категорию, ни удалять уже выбранный LED, ни попадать в ledDetails.
+                    extracted.equipment = undefined;
+                    extracted.ledDetails = undefined;
+                    extracted.ledContent = undefined;
+                    extracted.ledSuspension = undefined;
+                    deterministicAssistantText = 'К сожалению, в парке оборудования MLK нет проекторов, и мы не предоставляем такую услугу. Поэтому заменить LED-экран проектором не сможем. LED-экран оставляю в заявке; если вы захотите его убрать, просто скажите об этом.';
+                    fixedAck = true;
+                }
 
 
                 // Защита от переноса информации между
@@ -9257,7 +9333,7 @@ addHistory(
                 // Любое содержательное уточнение по LED дополняет исходное описание,
                 // а не стирает его. Размеры полезны, но не обязательны, если
                 // экран описан через сцену/расположение или решение оставлено MLK.
-                if (expectedField === 'ledDetails' && previousLedDetails && !isUnsupportedProjectorAlternative(userText)) {
+                if (expectedField === 'ledDetails' && previousLedDetails && !isProjectorRequestInLedContext(userText, state, expectedField)) {
                     const ledReply = userText.trim();
                     const acknowledgementOnly = /^(?:супер|отлично|хорошо|ок|окей|понятно|спасибо|да|ага|класс|замечательно)[.!\s🙏👍🙂😊]*$/i.test(ledReply) || SKIP_QUESTION_RE.test(ledReply) || /(?:написано|писал[а-я]*|говорил[а-я]*|сказал[а-я]*)\s+(?:же|уже)|я\s+же|уже\s+(?:писал|говорил|сказал)/i.test(ledReply);
                     const ledDimensions = ledReply.match(/(\d+(?:[,.]\d+)?)\s*(?:м|метр(?:а|ов)?)?\s*(?:×|х|x|на)\s*(\d+(?:[,.]\d+)?)\s*(?:м|метр(?:а|ов)?)?/i);
@@ -9395,7 +9471,7 @@ addHistory(
                         delete state.deferredFields.dateConflict;
                     }
                 } else if (!suppressControlledQuestion && !endDateCorrectionRequest && !isQuestionIntent && !skipPreserve &&
-                    !(expectedField === 'ledDetails' && isUnsupportedProjectorAlternative(userText))) {
+                    !(expectedField === 'ledDetails' && isProjectorRequestInLedContext(userText, state, expectedField))) {
                     preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
 
@@ -9410,7 +9486,7 @@ addHistory(
 
                 // Даже при ошибке DeepSeek не возвращаем клиенту тот же вопрос.
                 if (!suppressControlledQuestion && !isQuestionIntent && !skipPreserve &&
-                    !(expectedField === 'ledDetails' && isUnsupportedProjectorAlternative(userText))) {
+                    !(expectedField === 'ledDetails' && isProjectorRequestInLedContext(userText, state, expectedField))) {
                     preserveUnparsedAnswer(state, expectedField, userText, expectedValueBefore);
                 }
             }
@@ -9757,6 +9833,7 @@ addHistory(
         // Если заявка собрана и клиент уточнил/исправил данные (или закрыл последний
         // необязательный вопрос), показываем полный итог с кнопками «Подтвердить / Исправить».
         const showSummary = !deterministicReply &&
+            !projectorAlternativeNotice &&
             applicationComplete &&
             applicationChanged &&
             !['manager_request', 'out_of_scope'].includes(intent);
