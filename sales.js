@@ -5176,7 +5176,7 @@ function buildControlledQuestion(
             return 'Есть ли звуковой райдер?';
 
         case 'backline':
-            return 'Нужно ли оборудование для бэклайна: мониторы, барабаны, комбо, инструменты и т. д.? Если не требуется — так и напишите.';
+            return 'Потребуется ли бэклайн для музыкантов — сценические мониторы, барабанная установка, гитарные или басовые комбо, инструменты? Если не требуется, просто напишите об этом.';
 
         case 'lightDetails':
             return 'Какие задачи по свету необходимо решить? Например: подсветка сцены, создание атмосферы в помещении, аплайтинг и т. д.';
@@ -7642,7 +7642,14 @@ async function processFileMessage(
         new Date().toISOString();
 
 
-    return `Файл «${fileName}» получил. Передам его менеджеру для изучения. Если в файле есть важные параметры, которые нужно учесть в заявке, менеджер сможет проверить их при подготовке предложения.`;
+    // В отдельном режиме «Отправить ТЗ / файлы» сохраняем прежний ответ:
+    // этот сценарий не должен меняться вместе с обработкой файлов в квалификации.
+    if (state.intakeMode === true) {
+        return `Файл «${fileName}» получил. Я передам его в отдел подготовки КП и учту информацию из него при работе с заявкой.`;
+    }
+
+    // Во время обычной квалификации не утверждаем, что содержимое файла уже прочитано.
+    return `Файл «${fileName}» получил. Передам его менеджеру для изучения. Если в документе есть важные параметры, которые нужно учесть в заявке, менеджер сможет проверить их при подготовке предложения.`;
 }
 
 
@@ -8583,49 +8590,26 @@ ${currentQuestion}`
 
             cleanDependentFields(state);
 
-            // Важно: intakeMode — отдельный согласованный режим приёма файлов.
-            // В нём сохраняем прежнее поведение: принять несколько материалов
-            // и ждать нажатия «Обсудить проект». Не выходим из этого режима.
-            const wasIntakeMode = state.intakeMode === true;
             let text = fileText;
 
-            // В обычной квалификации файл не останавливает диалог.
-            // Подтверждаем получение и сразу повторяем актуальный следующий шаг,
-            // выбранный Sales Engine. Само содержимое файла не считаем прочитанным.
-            if (!wasIntakeMode) {
-                const pendingOptional = getPendingOptionalStep(state);
-                if (pendingOptional) {
-                    state.optional.asked = pendingOptional;
-                    text = `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
-                } else {
-                    const nextQuestion = buildControlledQuestion(state);
-                    if (nextQuestion) {
-                        text = `${fileText}\n\n${nextQuestion}`;
-                    }
+            // Отдельный режим приёма материалов остаётся прежним:
+            // только подтверждаем файл и предлагаем кнопку «Обсудить проект».
+            // В активной квалификации после подтверждения файла сразу задаём
+            // следующий незакрытый вопрос — клиенту не нужно писать повторно.
+            if (!state.intakeMode) {
+                const nextQuestion = buildControlledQuestion(state);
+                if (nextQuestion) {
+                    const optionalStep = calculateMissing(state).length
+                        ? null
+                        : getPendingOptionalStep(state);
+                    if (optionalStep) state.optional.asked = optionalStep;
+                    text = `${fileText}\n\n${nextQuestion}`;
                 }
             }
 
             addHistory(state, 'assistant', text);
-            const result = prepareResult(
-                state,
-                text,
-                wasIntakeMode ? 'file_intake' : 'qualification'
-            );
-
-            // Если обязательные и необязательные вопросы уже завершены,
-            // prepareResult формирует итоговую заявку вместо исходного текста.
-            // Не теряем подтверждение получения файла: показываем его перед итогом.
-            if (
-                !wasIntakeMode &&
-                result.stage === 'summary' &&
-                result.text !== text
-            ) {
-                result.text = `${fileText}\n\n${result.text}`;
-            }
-
-            // В отдельном режиме приёма материалов кнопка и ожидание
-            // «Обсудить проект» остаются без изменений.
-            if (wasIntakeMode) {
+            const result = prepareResult(state, text, state.intakeMode ? 'file_intake' : 'qualification');
+            if (state.intakeMode) {
                 result.actions = [{ type: 'quick_reply', tag: 'discuss_project' }];
                 result.stage = 'file_intake';
             }
@@ -8875,19 +8859,39 @@ addHistory(
         const isAction =
             normalized.type === 'action';
 
+        // Короткое «так давай» означает продолжить квалификацию.
+        // Это не ответ на текущее поле и не вопрос клиента: не отправляем фразу
+        // в extraction, а сразу задаём следующий контролируемый вопрос.
+        const isQualificationContinueCommand =
+            !isAction &&
+            /^(?:ну\s+)?так\s+давай[.!\s]*$/i.test(userText.trim()) &&
+            calculateMissing(state).length > 0;
+
 
         let suppressControlledQuestion = false;
         let endDateCorrectionRequest = false;
         let dateStartCorrectionRequest = false;
         let ambiguousEndDateRequest = false;
         let liftDimensionsLaterRequest = false;
-        let deterministicAssistantText = '';
+        let deterministicAssistantText = isQualificationContinueCommand ? 'Хорошо, продолжим.' : '';
         let projectorAlternativeNotice = false;
         let extractionFailed = false;
         let optionalHandled = false;
         let skipPreserve = false;
-        let fixedAck = false;
+        let fixedAck = isQualificationContinueCommand;
         let silentAck = false;
+
+        // Отказ от звукового райдера приходит штатной кнопкой.
+        // Для такого ответа не вызываем DeepSeek: он иногда повторяет
+        // вопрос о бэклайне дважды и обрывает перечисление на «и т.».
+        if (
+            isAction &&
+            normalized.tag === 'ask_sound_rider' &&
+            normalized.value === 'no'
+        ) {
+            deterministicAssistantText = 'Понял, звуковой райдер не требуется.';
+            fixedAck = true;
+        }
 
 
         // --------------------------------------------------------
@@ -9041,7 +9045,7 @@ addHistory(
         let intent =
             'qualification';
 
-        if (!isAction) {
+        if (!isAction && !isQualificationContinueCommand) {
 
             try {
 
@@ -9065,7 +9069,9 @@ addHistory(
             looksLikeClientQuestion(userText);
 
         const skipExtraction =
-            intent === 'out_of_scope' || (intent === 'greeting' && isGreetingOnlyMessage(userText));
+            isQualificationContinueCommand ||
+            intent === 'out_of_scope' ||
+            (intent === 'greeting' && isGreetingOnlyMessage(userText));
 
 
         // --------------------------------------------------------
