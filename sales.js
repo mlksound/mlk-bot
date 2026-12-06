@@ -1319,6 +1319,21 @@ function applyDirectContextualAnswers(state, text, expectedField = null) {
         state.confirmationStatus = state.confirmationStatus || {};
         state.confirmationStatus.mountTime = 'confirmed';
         if (state.deferredFields) { delete state.deferredFields.mount; delete state.deferredFields.mountTime; }
+
+        // mountTime в текущей схеме хранит дату (ISO), а не дедлайн.
+        // Поэтому точное ограничение «до 7 утра» дополнительно сохраняем
+        // в additionalInfo, не превращая его в ложное время начала монтажа.
+        const mountClause = lower.match(/(?:монтаж\w*|монтир\w*|установк\w*)[^.;\n]{0,120}/i)?.[0] || '';
+        const deadline = mountClause.match(/(?:до|к)\s*(\d{1,2})(?::([0-5]\d))?\s*(?:час(?:а|ов)?|утра|дня|вечера)?/i);
+        if (deadline) {
+            const hour = String(Number(deadline[1])).padStart(2, '0');
+            const minute = String(deadline[2] || '00').padStart(2, '0');
+            const note = `Крайний срок монтажа: до ${hour}:${minute}`;
+            const currentInfo = String(state.project.additionalInfo || '').trim();
+            if (!currentInfo.toLowerCase().includes(note.toLowerCase())) {
+                state.project.additionalInfo = [currentInfo, note].filter(Boolean).join('; ');
+            }
+        }
     }
 
     // Сохраняем монтаж за день до события и демонтаж после окончания,
@@ -2372,8 +2387,17 @@ function mergeProjectData(
         const incomingCompany = String(extracted.client.company).trim();
         const currentCompany = String(state.client.company || '').trim();
         const isBareLegalForm = /^(?:ООО|ОАО|ЗАО|ОДО|ЧУП|УП|ИП)$/i.test(incomingCompany);
-        if (incomingCompany && !(isBareLegalForm && currentCompany.length > incomingCompany.length)) {
+        const sourceText = String(source || '');
+        const venueNamePattern = /(?:арен[аы]|стадион\w*|манеж\w*|дворец\s+спорт\w*|спорткомплекс\w*|площадк\w*|концертн\w*\s+зал|выставочн\w*\s+центр)/i;
+        const explicitCompanyContext = /(?:представляю|представляем|от\s+имени|наша\s+компан\w*|компан\w*|организац\w*|федерац\w*|бренд\w*)/i.test(sourceText);
+        const normalizedCompany = incomingCompany.toLowerCase().replace(/[«»"'.,]/g, '').replace(/\s+/g, ' ').trim();
+        const normalizedLocation = String(extracted.location || '').toLowerCase().replace(/[«»"'.,]/g, '').replace(/\s+/g, ' ').trim();
+        const companyIsVenue = venueNamePattern.test(incomingCompany) && !explicitCompanyContext;
+        const companyIsLocation = !explicitCompanyContext && normalizedLocation && (normalizedLocation === normalizedCompany || normalizedLocation.startsWith(normalizedCompany + ' '));
+        if (incomingCompany && !companyIsVenue && !companyIsLocation && !(isBareLegalForm && currentCompany.length > incomingCompany.length)) {
             state.client.company = incomingCompany;
+        } else if (companyIsVenue || companyIsLocation) {
+            console.log('[SALES] Ignored venue name as client company:', incomingCompany);
         }
     }
 
@@ -2935,7 +2959,9 @@ function hasLedQuantity(value) {
 }
 
 function explicitlyUnknownDimensions(value) {
-    return /(?:размер\w*.{0,25}(?:неизвест|не знаю|не определ)|(?:не знаю|пока неизвестно|пока не определено|уточним позже|определим позже|на ваше усмотрение|вы сами решите|решите сами))/i.test(String(value || ''));
+    const text = String(value || '');
+    return /(?:размер\w*.{0,25}(?:неизвест|не знаю|не определ)|(?:не знаю|пока неизвестно|пока не определено|уточним позже|определим позже|на ваше усмотрение|вы сами решите|решите сами))/i.test(text) ||
+        /размер\w*.{0,90}(?:в\s+(?:тз|т\s*з|техническ\w*\s+задан\w*|документ\w*|файл\w*)\s+(?:есть|указан|прописан|описан)|(?:есть|указан|прописан|описан).{0,35}(?:тз|т\s*з|документ\w*|файл\w*)|сейчас\s+пришлю|пришлю\s+(?:тз|файл|документ))/i.test(text);
 }
 
 
@@ -2971,6 +2997,18 @@ function isConversationalMetaMessage(text) {
 
 function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefined) {
     const answer = String(rawAnswer || '').trim();
+    // Если клиент оставляет готовность оборудования на усмотрение MLK,
+    // не повторяем вопрос о дате/времени. Менеджер согласует её при подготовке.
+    if (
+        ['readyDate', 'readyDateTime'].includes(field) &&
+        /^(?:без\s+разниц[а-яё]*|на\s+ваше\s+усмотрени\w*|не\s+принципиальн\w*|как\s+вам\s+удобн\w*|по\s+согласовани\w*)[.!\s]*$/i.test(answer)
+    ) {
+        deferField(state, 'readyDate', `Клиент оставил дату/время готовности оборудования на усмотрение MLK: ${answer}`);
+        state.confirmationStatus = state.confirmationStatus || {};
+        state.confirmationStatus.readyDate = 'tentative';
+        return true;
+    }
+
     // Поле передаётся сюда как expectedField, то есть вопрос действительно
     // ожидал этот ответ. Не проверяем calculateMissing повторно: после частичного
     // extraction модель могла изменить другие поля, и такая проверка мешала
@@ -7645,7 +7683,7 @@ async function processFileMessage(
     // В отдельном режиме «Отправить ТЗ / файлы» сохраняем прежний ответ:
     // этот сценарий не должен меняться вместе с обработкой файлов в квалификации.
     if (state.intakeMode === true) {
-        return `Файл «${fileName}» получил. Я передам его в отдел подготовки КП и учту информацию из него при работе с заявкой.`;
+        return `Файл «${fileName}» получил. Передам его менеджеру для изучения. Можете отправить остальные материалы. Когда будете готовы обсудить проект, нажмите кнопку «Обсудить проект».`;
     }
 
     // Во время обычной квалификации не утверждаем, что содержимое файла уже прочитано.
@@ -7712,16 +7750,16 @@ function cleanAcknowledgementText(text) {
     // «Зафиксировал: зафиксировал — персонал...» -> «Зафиксировал: персонал...».
     // DeepSeek иногда возвращает подтверждение и в начале, и внутри сформированной фразы.
     value = value.replace(
-        new RegExp('^(\s*' + ack + ')\s*[:,]\s*' + ack + '\s*[:;,—–-]\s*', 'i'),
+        new RegExp('^\\s*(' + ack + ')\\s*[:,]\\s*' + ack + '\\s*[:;,—–-]\\s*', 'i'),
         '$1: '
     );
 
     // «... — зафиксировал» и «... . Зафиксировал» не должны дублировать подтверждение.
-    value = value.replace(new RegExp('\s*[—–-]\s*' + ack + '[.!?]*\s*$', 'i'), '.');
-    value = value.replace(new RegExp('([.!?])\s*' + ack + '[.!?]*\s*$', 'i'), '$1');
+    value = value.replace(new RegExp('\\s*[—–-]\\s*' + ack + '[.!?]*\\s*$', 'i'), '.');
+    value = value.replace(new RegExp('([.!?])\\s*' + ack + '[.!?]*\\s*$', 'i'), '$1');
 
     // «Зафиксировал: спектакль. Записал.» -> одно подтверждение.
-    const duplicate = value.match(new RegExp('^\s*(' + ack + ')\s*[:,!]\s*(.+?)\\.\s*' + ack + '[.!?]*\s*$', 'i'));
+    const duplicate = value.match(new RegExp('^\\s*(' + ack + ')\\s*[:,!]\\s*(.+?)\\.\\s*' + ack + '[.!?]*\\s*$', 'i'));
     if (duplicate) value = `${duplicate[1][0].toUpperCase()}${duplicate[1].slice(1)}: ${duplicate[2].trim()}.`;
 
     // Только пробелы и табуляции: переводы строк (абзацы, списки) не трогаем.
