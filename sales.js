@@ -2999,14 +2999,24 @@ function preserveUnparsedAnswer(state, field, rawAnswer, previousValue = undefin
     const answer = String(rawAnswer || '').trim();
     // Если клиент оставляет готовность оборудования на усмотрение MLK,
     // не повторяем вопрос о дате/времени. Менеджер согласует её при подготовке.
-    if (
-        ['readyDate', 'readyDateTime'].includes(field) &&
-        /^(?:без\s+разниц[а-яё]*|на\s+ваше\s+усмотрени\w*|не\s+принципиальн\w*|как\s+вам\s+удобн\w*|по\s+согласовани\w*)[.!\s]*$/i.test(answer)
-    ) {
-        deferField(state, 'readyDate', `Клиент оставил дату/время готовности оборудования на усмотрение MLK: ${answer}`);
-        state.confirmationStatus = state.confirmationStatus || {};
-        state.confirmationStatus.readyDate = 'tentative';
-        return true;
+    if (['readyDate', 'readyDateTime'].includes(field)) {
+        const readinessUnknown = /(?:пока\s+)?не\s+(?:знаю|известно|определено|определили|решили)|(?:пока\s+)?неизвестн[а-яё]*/i.test(answer);
+        const readinessDeferred =
+            /за\s+нескольк[а-яё]*\s+(?:час[а-яё]*|минут[а-яё]*)/i.test(answer) ||
+            /за\s+\d+\s*[-–—]\s*\d+\s*(?:час[а-яё]*|минут[а-яё]*)/i.test(answer) ||
+            /(?:уточн[а-яё]*.{0,35}(?:позже|с\s+площадк[а-яё]*|у\s+площадк[а-яё]*|у\s+менеджер[а-яё]*)|позже.{0,30}уточн[а-яё]*)/i.test(answer) ||
+            /(?:без\s+разниц[а-яё]*|на\s+ваше\s+усмотрени[а-яё]*|не\s+принципиальн[а-яё]*|как\s+вам\s+удобн[а-яё]*|по\s+согласовани[а-яё]*|в\s+любое\s+время)/i.test(answer);
+
+        if (readinessUnknown || readinessDeferred) {
+            deferField(
+                state,
+                'readyDate',
+                `Клиент сообщил о готовности оборудования: ${answer}`
+            );
+            state.confirmationStatus = state.confirmationStatus || {};
+            state.confirmationStatus.readyDate = readinessUnknown ? 'unknown' : 'tentative';
+            return true;
+        }
     }
 
     // Поле передаётся сюда как expectedField, то есть вопрос действительно
@@ -3147,20 +3157,36 @@ const DEFERRED_FIELD_LABELS = {
     eventLevel: 'Уровень технических требований',
     guestCount: 'Количество гостей',
     personnel: 'Требуемый персонал',
+    personnelDetails: 'Детали работы персонала',
     dateStart: 'Дата и время начала',
     dateEnd: 'Дата и время окончания',
+    eventTimes: 'Время начала и окончания мероприятия',
+    dateStartTime: 'Время начала мероприятия',
+    dateEndTime: 'Время окончания мероприятия',
     readyDate: 'Время готовности оборудования',
+    readyDateTime: 'Время готовности оборудования',
     dateConflict: 'Проверка последовательности дат начала и окончания',
     ledDetails: 'Тип, расположение и размеры LED-экранов',
+    ledContent: 'Контент для LED-экранов',
+    ledSuspension: 'Способ установки LED-экранов',
     place: 'Место проведения: улица или помещение',
-    eventDays: 'Сколько дней идёт мероприятие',
+    eventDays: 'Продолжительность мероприятия',
     city: 'Город площадки',
+    stageDetails: 'Сценические конструкции',
     stageDims: 'Размеры сценических конструкций',
+    stageSurface: 'Покрытие площадки для сцены',
+    soundDetails: 'Звуковая программа',
+    soundRider: 'Звуковой райдер',
+    backline: 'Бэклайн',
+    lightDetails: 'Задачи по свету',
+    lightFixtures: 'Требования к световым приборам',
+    mount: 'Условия монтажа',
+    mountTime: 'Дата и время монтажа',
+    demount: 'Условия демонтажа',
+    demountTime: 'Дата и время демонтажа',
     floor: 'Этаж площадки',
     lift: 'Тип лифта / способ подъёма',
-    liftDimensions: 'Размеры лифта',
-    soundRider: 'Звуковой райдер',
-    lightFixtures: 'Требования к световым приборам'
+    liftDimensions: 'Размеры лифта'
 };
 
 // ============================================================
@@ -3816,6 +3842,7 @@ if (
 
     if (
         equipment.includes('led') &&
+        !isDeferred(evaluationState, 'ledDetails') &&
         (!p.ledDetails || ((!hasExplicitDimensions(p.ledDetails) || !hasLedQuantity(p.ledDetails)) && !ledDimensionsExplicitlyDeferred))
     ) {
 
@@ -5705,11 +5732,19 @@ function buildManagerSummary(
 
     const statusLabels = {
         eventType: 'Формат', eventLevel: 'Уровень требований', guestCount: 'Количество гостей',
-        dateStart: 'Дата начала', dateEnd: 'Дата окончания', readyDate: 'Готовность оборудования',
-        location: 'Адрес площадки', place: 'Тип площадки', floor: 'Этаж', lift: 'Лифт',
-        liftDimensions: 'Размеры лифта', equipment: 'Оборудование', personnel: 'Персонал',
-        stageDetails: 'Сценические конструкции', soundDetails: 'Звуковая программа',
-        lightDetails: 'Задачи по свету', ledDetails: 'LED-экраны', mount: 'Монтаж', demount: 'Демонтаж'
+        personnel: 'Персонал', personnelDetails: 'Детали работы персонала',
+        eventDays: 'Продолжительность мероприятия', dateStart: 'Дата начала', dateEnd: 'Дата окончания',
+        eventTimes: 'Время начала и окончания мероприятия', dateStartTime: 'Время начала мероприятия',
+        dateEndTime: 'Время окончания мероприятия', readyDate: 'Готовность оборудования',
+        readyDateTime: 'Время готовности оборудования', dateConflict: 'Последовательность дат',
+        location: 'Адрес площадки', city: 'Город площадки', place: 'Тип площадки', floor: 'Этаж', lift: 'Лифт',
+        liftDimensions: 'Размеры лифта', equipment: 'Оборудование',
+        stageDetails: 'Сценические конструкции', stageDims: 'Размеры сценических конструкций',
+        stageSurface: 'Покрытие площадки для сцены', soundDetails: 'Звуковая программа',
+        soundRider: 'Звуковой райдер', backline: 'Бэклайн', lightDetails: 'Задачи по свету',
+        lightFixtures: 'Световые приборы', ledDetails: 'LED-экраны', ledContent: 'Контент LED',
+        ledSuspension: 'Способ установки LED', mount: 'Монтаж', mountTime: 'Дата и время монтажа',
+        demount: 'Демонтаж', demountTime: 'Дата и время демонтажа'
     };
     const statusDisplayValue = field => {
         const value = state.project[field];
@@ -6243,8 +6278,8 @@ function buildManagerSummary(
     }
 
     lines.push(
-        deferredEntries.length
-            ? 'Статус: можно готовить предварительное КП; перечисленные пункты уточнить с клиентом.'
+        deferredEntries.length || hasUnconfirmedValues
+            ? 'Статус: можно готовить предварительное КП; предварительные и отложенные пункты проверить с клиентом.'
             : 'Статус: готово к подготовке КП'
     );
 
@@ -8164,6 +8199,9 @@ function parseLeadMinutes(text) {
     let match;
 
     if (/за\s+полчаса/.test(t)) return 30;
+    // Диапазон нельзя сводить к нижней границе: «за 2–3 часа» остаётся
+    // предварительным ответом и передаётся менеджеру без выдуманного точного времени.
+    if (/за\s+\d+\s*[-–—]\s*\d+\s*(?:час|мин)/.test(t)) return null;
     if ((match = t.match(/за\s+(\d+(?:[.,]\d+)?)\s*мин/))) return Math.round(num(match[1]));
     if ((match = t.match(/за\s+(\d+(?:[.,]\d+)?|один|одну|два|две|три|четыре|пять|шесть|пару|пара|полтора)\s*час/))) return Math.round(num(match[1]) * 60);
     if (/за\s+час(?![а-я])/.test(t)) return 60;
@@ -8186,8 +8224,10 @@ function applyRelativeReadiness(state, text) {
     p.readyDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     p.readyDateTimeRange = null;
     p.readyChoice = 'custom';
+    const approximate = /(?:около|примерно|приблизительно|ориентировочно|где-то|где то|наверное|вероятно|скорее всего|пару)/i.test(String(text || ''));
+    p.readyDateApproximate = approximate;
     state.confirmationStatus = state.confirmationStatus || {};
-    state.confirmationStatus.readyDate = 'confirmed';
+    state.confirmationStatus.readyDate = approximate ? 'tentative' : 'confirmed';
     if (state.deferredFields) delete state.deferredFields.readyDate;
     return true;
 }
@@ -8315,6 +8355,14 @@ function applyOptionalAnswer(state, step, text) {
                 optional[step] = 'done';
                 return 'done';
             }
+            // Первое подтверждение фиксирует уже сохранённые контакты и оставляет
+            // один недостающий необязательный контакт. Повторное «верно» означает,
+            // что клиент не хочет добавлять второй контакт: завершаем шаг, не зацикливаясь.
+            if (optional[step] === 'confirmed_partial') {
+                optional[step] = 'done';
+                return 'done';
+            }
+            optional[step] = 'confirmed_partial';
             return 'confirmed_partial';
         }
         if (/^(?:нет|не актуальн[аоы]?|изменил[оа]?сь|другой номер)\b/i.test(value)) {
@@ -9147,7 +9195,7 @@ addHistory(
                         : outcome === 'saved_contact_info'
                             ? `Да, у меня сохранён ваш телефон: ${state.client.contacts || 'не указан'}.`
                             : outcome === 'confirmed_partial'
-                                ? 'Хорошо, эти данные оставлю. Уточним недостающий контакт.'
+                                ? 'Хорошо, сохранённые контактные данные оставляем.'
                                 : 'Записал.';
                 fixedAck = true;
             }
