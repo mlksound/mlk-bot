@@ -3838,7 +3838,7 @@ async function processTelegramClientMessage(
                 fileName:
                     telegramFiles[0].name,
 
-                fileCaption:
+                fileText:
                     text || '',
 
                 clientName:
@@ -3857,9 +3857,13 @@ async function processTelegramClientMessage(
             };
         }
 
-        await sendTelegramTyping(
-            clientId
-        );
+        // Typing indicator is cosmetic. A Telegram timeout here must not
+        // prevent Sales Engine processing or trigger MANAGER mode.
+        try {
+            await sendTelegramTyping(clientId);
+        } catch (typingError) {
+            warn('Telegram typing indicator error:', typingError.message);
+        }
 
         // Telegram Business uses its dedicated application-flow handler.
         // Ordinary Telegram chats keep the existing Sales Engine path.
@@ -3890,43 +3894,35 @@ async function processTelegramClientMessage(
             return;
         }
 
-        const replyMarkup =
-            buildTelegramReplyMarkup(
-                result?.actions
-            );
-
-        await sendTelegramMessage(
-            clientId,
-            answer,
-            replyMarkup
-                ? {
-                    reply_markup: replyMarkup
-                }
-                : {}
-        );
-
-        await mirrorToAdmin(
-            clientId,
-            'ai',
-            answer
-        );
-
+        const replyMarkup = buildTelegramReplyMarkup(result?.actions);
+        let telegramDelivered = false;
         try {
-
-            await sendToBitrixConnector(
+            await sendTelegramMessage(
                 clientId,
                 answer,
-                'ai',
-                message.from,
-                []
+                replyMarkup ? { reply_markup: replyMarkup } : {}
             );
+            telegramDelivered = true;
+        } catch (deliveryError) {
+            error('Telegram reply delivery error:', deliveryError.message);
+        }
 
+        // Keep the prepared answer visible to managers even if Telegram
+        // delivery failed. This is a mirror, not an automatic retry queue.
+        try {
+            await mirrorToAdmin(clientId, 'ai', answer);
+        } catch (mirrorError) {
+            error('AI reply admin mirror error:', mirrorError.message);
+        }
+
+        try {
+            await sendToBitrixConnector(clientId, answer, 'ai', message.from, []);
         } catch (e) {
+            error('Sales Engine -> Bitrix error:', e.message);
+        }
 
-            error(
-                'Sales Engine -> Bitrix error:',
-                e.message
-            );
+        if (!telegramDelivered) {
+            warn('AI answer was prepared and mirrored where possible, but Telegram delivery was not confirmed.');
         }
 
     } catch (e) {
@@ -4964,17 +4960,23 @@ async function processTelegramCallback(
         if (
             salesAction === 'send_files'
         ) {
-
-            await answerTelegramCallback(
-                callbackQuery.id,
-                'Можно отправить файл'
+            await answerTelegramCallback(callbackQuery.id, 'Можно отправлять материалы');
+            const result = await processSalesMessage(clientId, {
+                type: 'action',
+                tag: 'start_file_intake'
+            });
+            await relaySalesCallbackToBitrix(
+                clientId,
+                'Клиент выбрал «Отправить ТЗ / файлы»',
+                result,
+                callbackQuery
             );
-
+            const replyMarkup = buildTelegramReplyMarkup(result?.actions);
             await sendTelegramMessage(
                 clientId,
-                'Отлично. Отправляйте ТЗ, райдер или другие материалы по проекту. Я передам их команде MLK.'
+                String(result?.text || '').trim(),
+                replyMarkup ? { reply_markup: replyMarkup } : {}
             );
-
             return;
         }
 

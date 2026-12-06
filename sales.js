@@ -303,6 +303,7 @@ function ensureStateExtras(state) {
     }
     if (!state.deferredFields) state.deferredFields = {};
     if (!state.confirmationStatus) state.confirmationStatus = {};
+    if (typeof state.intakeMode !== 'boolean') state.intakeMode = false;
     return state;
 }
 
@@ -3478,21 +3479,36 @@ if (
         return missing;
     }
 
-    if (isDeferred(evaluationState, 'readyDate') && /После переноса мероприятия/.test(String(evaluationState.deferredFields.readyDate || ''))) {
+    const readinessDeferredText = String(evaluationState.deferredFields?.readyDate || '');
+    const readinessDeferred = isDeferred(evaluationState, 'readyDate');
+
+    // Системно отклонённая дата (готовность позже начала мероприятия) —
+    // не обычный ответ клиента «пока не знаю». Её нельзя пропускать как
+    // безобидное отложенное уточнение.
+    if (readinessDeferred && /Указана готовность .{1,80}, но мероприятие начинается/i.test(readinessDeferredText)) {
+        missing.push({ field: 'readyDate', action: 'ask_ready_date' });
+        return missing;
+    }
+
+    // После переноса даты мероприятия прежняя готовность требует отдельного
+    // внимания. Это также не обычный отложенный ответ клиента.
+    if (readinessDeferred && /После переноса мероприятия/i.test(readinessDeferredText)) {
         missing.push({ field: 'readyDate', action: 'confirm_ready_date_after_event_move' });
         return missing;
     }
 
-    if (!hasDateOrDateTime(p.readyDate)) {
+    // Обычный ответ клиента, который пока нельзя уточнить, не блокирует
+    // квалификацию. Системные конфликты обработаны выше.
+    const clientReadinessDeferred = readinessDeferred;
+
+    if (!hasDateOrDateTime(p.readyDate) && !clientReadinessDeferred) {
         missing.push({
             field: 'readyDate',
-            action: isDeferred(evaluationState, 'readyDate') || p.readyChoice === 'earlier'
-                ? 'ask_ready_date'
-                : 'ask_ready_choice'
+            action: p.readyChoice === 'earlier' ? 'ask_ready_date' : 'ask_ready_choice'
         });
         return missing;
     }
-    if (!hasDateAndTime(p.readyDate)) {
+    if (!clientReadinessDeferred && !hasDateAndTime(p.readyDate)) {
         missing.push({ field: 'readyDateTime', action: 'text_question', dateField: 'readyDate', label: 'готовности оборудования', value: p.readyDate });
         return missing;
     }
@@ -6637,6 +6653,13 @@ function calculateStage(
     missing
 ) {
 
+    // Приём материалов — самостоятельный режим заявки. Он имеет приоритет
+    // над обычными стадиями квалификации/резюме, пока клиент не выберет
+    // «Обсудить проект».
+    if (state?.intakeMode === true) {
+        return 'file_intake';
+    }
+
     if (
         intent === 'manager_request'
     ) {
@@ -7722,7 +7745,10 @@ function prepareResult(
             ? null
             : getPendingOptionalStep(state);
 
+    // В режиме приёма файлов нельзя объявлять заявку собранной,
+    // запрашивать подтверждение или показывать кнопки подтверждения.
     const complete =
+        state.intakeMode !== true &&
         !missing.length && !optionalStep;
 
 
@@ -8489,6 +8515,17 @@ ${currentQuestion}`
         return prepareResult(state, staleText, 'clarification');
     }
 
+    if (normalized.type === 'action' && normalized.tag === 'start_file_intake') {
+        state.intakeMode = true;
+        state.stage = 'file_intake';
+        const text = 'Хорошо, переходим к приёму материалов. Отправьте ТЗ, райдер, схему или другие файлы. Можно прислать несколько сообщений подряд. Когда будете готовы обсудить проект, нажмите кнопку ниже.';
+        addHistory(state, 'user', 'Выбрал «Отправить ТЗ / файлы»');
+        addHistory(state, 'assistant', text);
+        state.updatedAt = new Date().toISOString();
+        await persistSalesState(state);
+        return { text, actions: [{ type: 'quick_reply', tag: 'discuss_project' }], project: state.project, missing: calculateMissing(state), stage: 'file_intake', intent: 'file_intake', readyForManager: false, confirmationStatus: state.confirmation.status, managerSummary: buildManagerSummary(state) };
+    }
+
     try {
 
         // --------------------------------------------------------
@@ -8546,37 +8583,18 @@ ${currentQuestion}`
 
             cleanDependentFields(state);
 
-            const pendingOptional =
-                getPendingOptionalStep(
-                    state
-                );
-
-            let text =
-                fileText;
-
-            if (
-                pendingOptional
-            ) {
-
-                state.optional.asked =
-                    pendingOptional;
-
-                text =
-                    `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
+            const pendingOptional = state.intakeMode ? null : getPendingOptionalStep(state);
+            let text = fileText;
+            if (pendingOptional) {
+                state.optional.asked = pendingOptional;
+                text = `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
             }
-
-            addHistory(
-                state,
-                'assistant',
-                text
-            );
-
-            const result =
-                prepareResult(
-                    state,
-                    text,
-                    'qualification'
-                );
+            addHistory(state, 'assistant', text);
+            const result = prepareResult(state, text, state.intakeMode ? 'file_intake' : 'qualification');
+            if (state.intakeMode) {
+                result.actions = [{ type: 'quick_reply', tag: 'discuss_project' }];
+                result.stage = 'file_intake';
+            }
 
             if (
                 initialGreeting
@@ -8628,6 +8646,7 @@ ${currentQuestion}`
             normalized.tag === 'discuss_project'
         ) {
 
+            state.intakeMode = false;
             addHistory(
                 state,
                 'user',
@@ -8776,6 +8795,14 @@ addHistory(
             'user',
             userText
         );
+
+        if (state.intakeMode && normalized.type !== 'action') {
+            const intakeText = 'Сообщение получил. Можете продолжать отправлять материалы. Когда захотите перейти к обсуждению проекта, нажмите кнопку «Обсудить проект».';
+            addHistory(state, 'assistant', intakeText);
+            state.updatedAt = new Date().toISOString();
+            await persistSalesState(state);
+            return { text: intakeText, actions: [{ type: 'quick_reply', tag: 'discuss_project' }], project: state.project, missing: calculateMissing(state), stage: 'file_intake', intent: 'file_intake', readyForManager: false, confirmationStatus: state.confirmation.status, managerSummary: buildManagerSummary(state) };
+        }
 
         // В текущей архитектуре хранится только одна запись заявки на клиента.
         // Не изображаем восстановление старой заявки и не отправляем такой запрос
