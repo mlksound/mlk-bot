@@ -7642,7 +7642,7 @@ async function processFileMessage(
         new Date().toISOString();
 
 
-    return `Файл «${fileName}» получил. Я передам его в отдел подготовки КП и учту информацию из него при работе с заявкой.`;
+    return `Файл «${fileName}» получил. Передам его менеджеру для изучения. Если в файле есть важные параметры, которые нужно учесть в заявке, менеджер сможет проверить их при подготовке предложения.`;
 }
 
 
@@ -8583,15 +8583,49 @@ ${currentQuestion}`
 
             cleanDependentFields(state);
 
-            const pendingOptional = state.intakeMode ? null : getPendingOptionalStep(state);
+            // Важно: intakeMode — отдельный согласованный режим приёма файлов.
+            // В нём сохраняем прежнее поведение: принять несколько материалов
+            // и ждать нажатия «Обсудить проект». Не выходим из этого режима.
+            const wasIntakeMode = state.intakeMode === true;
             let text = fileText;
-            if (pendingOptional) {
-                state.optional.asked = pendingOptional;
-                text = `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
+
+            // В обычной квалификации файл не останавливает диалог.
+            // Подтверждаем получение и сразу повторяем актуальный следующий шаг,
+            // выбранный Sales Engine. Само содержимое файла не считаем прочитанным.
+            if (!wasIntakeMode) {
+                const pendingOptional = getPendingOptionalStep(state);
+                if (pendingOptional) {
+                    state.optional.asked = pendingOptional;
+                    text = `${fileText}\n\n${getOptionalQuestion(state, pendingOptional)}`;
+                } else {
+                    const nextQuestion = buildControlledQuestion(state);
+                    if (nextQuestion) {
+                        text = `${fileText}\n\n${nextQuestion}`;
+                    }
+                }
             }
+
             addHistory(state, 'assistant', text);
-            const result = prepareResult(state, text, state.intakeMode ? 'file_intake' : 'qualification');
-            if (state.intakeMode) {
+            const result = prepareResult(
+                state,
+                text,
+                wasIntakeMode ? 'file_intake' : 'qualification'
+            );
+
+            // Если обязательные и необязательные вопросы уже завершены,
+            // prepareResult формирует итоговую заявку вместо исходного текста.
+            // Не теряем подтверждение получения файла: показываем его перед итогом.
+            if (
+                !wasIntakeMode &&
+                result.stage === 'summary' &&
+                result.text !== text
+            ) {
+                result.text = `${fileText}\n\n${result.text}`;
+            }
+
+            // В отдельном режиме приёма материалов кнопка и ожидание
+            // «Обсудить проект» остаются без изменений.
+            if (wasIntakeMode) {
                 result.actions = [{ type: 'quick_reply', tag: 'discuss_project' }];
                 result.stage = 'file_intake';
             }
