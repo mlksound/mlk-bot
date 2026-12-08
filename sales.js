@@ -304,6 +304,7 @@ function ensureStateExtras(state) {
     if (!state.deferredFields) state.deferredFields = {};
     if (!state.confirmationStatus) state.confirmationStatus = {};
     if (typeof state.intakeMode !== 'boolean') state.intakeMode = false;
+    if (!Array.isArray(state.pendingDayMessages)) state.pendingDayMessages = [];
     return state;
 }
 
@@ -723,6 +724,43 @@ function getMinskDateOnly() {
     }).formatToParts(new Date());
     const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
     return new Date(Number(values.year), Number(values.month) - 1, Number(values.day));
+}
+
+// Календарная дата по Минску для определения возвращения клиента на следующий день.
+// Сравниваем именно даты, а не интервалы в 24 часа.
+function getMinskCalendarDate(value = new Date()) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return null;
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Minsk', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getLastClientMessageAt(state) {
+    if (state?.lastClientMessageAt) return state.lastClientMessageAt;
+    const lastUserMessage = [...(Array.isArray(state?.history) ? state.history : [])]
+        .reverse()
+        .find(item => item?.role === 'user' && item?.timestamp);
+    return lastUserMessage?.timestamp || null;
+}
+
+function buildNextDayPromptResult(state, text) {
+    return {
+        text,
+        actions: [makeButtonsAction('restart_confirm', [
+            { text: 'Продолжить', value: 'continue' },
+            { text: 'Начать заново', value: 'restart' }
+        ])],
+        project: state.project,
+        missing: calculateMissing(state),
+        stage: state.stage,
+        intent: 'greeting',
+        readyForManager: false,
+        confirmationStatus: state.confirmation.status,
+        managerSummary: null
+    };
 }
 
 function normalizeExtractedDate(value, sourceText = '') {
@@ -7225,6 +7263,13 @@ async function processStart(
     const previousHistory = Array.isArray(existing.history)
         ? existing.history.slice()
         : [];
+    const previousLastClientMessageAt = existing.lastClientMessageAt || null;
+    const previousPendingDayMessages = Array.isArray(existing.pendingDayMessages)
+        ? existing.pendingDayMessages.slice()
+        : [];
+    const previousPendingDayChoice = existing.pendingDayChoice || null;
+    const previousPendingDayChoiceRecorded = existing.pendingDayChoiceRecorded === true;
+    const previousPendingDayRestartApplied = existing.pendingDayRestartApplied === true;
 
     // Контакты относятся к клиенту, а не к отдельной заявке.
     // При перезапуске очищаем проектные поля, но сохраняем имя и контакты.
@@ -7248,6 +7293,13 @@ async function processStart(
     // Новая заявка получает чистые проектные поля, но история общения
     // с клиентом сохраняется и остаётся доступной Дмитрию и менеджеру.
     state.history = previousHistory.slice(-MAX_HISTORY);
+    state.lastClientMessageAt = previousLastClientMessageAt;
+    state.pendingDayMessages = previousPendingDayMessages;
+    state.pendingDayChoice = previousPendingDayChoice;
+    state.pendingDayChoiceRecorded = previousPendingDayChoiceRecorded;
+    state.pendingDayRestartApplied = options.dayPromptRestart === true
+        ? true
+        : previousPendingDayRestartApplied;
 
 
     const text = options.compactGreeting
@@ -8537,7 +8589,8 @@ function isStaleQualificationAction(state, message) {
 
 async function processSalesMessageInner(
     clientId,
-    message
+    message,
+    internalOptions = {}
 ) {
 
     const normalized =
@@ -8567,6 +8620,153 @@ async function processSalesMessageInner(
 
     ensureStateExtras(state);
 
+    // --------------------------------------------------------
+    // NEXT CALENDAR DAY: ASK WHETHER TO CONTINUE OR RESTART
+    // --------------------------------------------------------
+    // Не запускаем DeepSeek и не меняем квалификацию до выбора клиента.
+    // Входящие сообщения (включая файлы) сохраняются в state JSON и будут
+    // обработаны по порядку после нажатия одной из двух кнопок.
+    const todayInMinsk = getMinskCalendarDate();
+
+    // Разрешаем выбрать текстом, если клиент не нажимает inline-кнопку.
+    // Вопросы и произвольные сообщения не считаем выбором — они остаются в очереди.
+    if (
+        !internalOptions.skipDayGate &&
+        normalized.type === 'text' &&
+        Array.isArray(state.pendingDayMessages) &&
+        state.pendingDayMessages.length > 0 &&
+        !looksLikeClientQuestion(normalized.text)
+    ) {
+        const typedChoice = String(normalized.text || '').trim();
+        const wantsRestart = RESTART_RE.test(typedChoice) || RESTART_ANSWER_RE.test(typedChoice);
+        const wantsContinue = CONTINUE_RE.test(typedChoice) && !wantsRestart;
+        if (wantsRestart || wantsContinue) {
+            normalized.type = 'action';
+            normalized.tag = 'restart_confirm';
+            normalized.value = wantsRestart ? 'restart' : 'continue';
+        }
+    }
+
+    const isClientPayload = normalized.type === 'text' || normalized.type === 'file';
+
+    if (!internalOptions.skipDayGate && isClientPayload) {
+        const existingPending = Array.isArray(state.pendingDayMessages)
+            ? state.pendingDayMessages
+            : [];
+        const lastClientAt = getLastClientMessageAt(state);
+        const lastClientDate = lastClientAt ? getMinskCalendarDate(lastClientAt) : null;
+        const hasPriorContext = state.history.length > 0 || Boolean(lastClientAt);
+
+        if (hasPriorContext && (existingPending.length || (lastClientDate && lastClientDate !== todayInMinsk))) {
+            state.pendingDayMessages = [...existingPending, normalized];
+            state.pendingDayPromptDate = todayInMinsk;
+            state.lastClientMessageAt = new Date().toISOString();
+            state.pendingRestart = false;
+
+            const promptText = 'С возвращением! Хотите продолжить наш предыдущий диалог с сохранёнными данными или начать заново?';
+            if (!existingPending.length) {
+                addHistory(state, 'assistant', promptText);
+            }
+            state.updatedAt = new Date().toISOString();
+            await persistSalesState(state);
+            return buildNextDayPromptResult(state, promptText);
+        }
+
+        // Фиксируем первое сообщение тоже: это позволит распознать возвращение
+        // на следующий день, даже если первое сообщение было только приветствием.
+        state.lastClientMessageAt = new Date().toISOString();
+    }
+
+    // --------------------------------------------------------
+    // RESOLVE NEXT-DAY CHOICE AND REPLAY QUEUED MESSAGES
+    // --------------------------------------------------------
+    if (
+        normalized.type === 'action' &&
+        normalized.tag === 'restart_confirm' &&
+        Array.isArray(state.pendingDayMessages) &&
+        state.pendingDayMessages.length > 0
+    ) {
+        const queuedMessages = state.pendingDayMessages.slice();
+        const lastClientMessageAt = state.lastClientMessageAt || new Date().toISOString();
+        const selectedChoice = state.pendingDayChoice || normalized.value;
+        state.pendingDayChoice = selectedChoice;
+        state.lastClientMessageAt = lastClientMessageAt;
+        await persistSalesState(state);
+
+        let prefixText = '';
+        if (selectedChoice === 'restart') {
+            if (state.pendingDayRestartApplied !== true) {
+                const startResult = await processStart(
+                    clientId,
+                    clientName,
+                    { force: true, dayPromptRestart: true }
+                );
+                prefixText = String(startResult?.text || '').trim();
+                state = await hydrateSalesState(clientId, clientName);
+                ensureStateExtras(state);
+            }
+            // processStart сохраняет очередь и признак применения сброса
+            // атомарно вместе с новой заявкой в одном JSON state.
+            state.lastClientMessageAt = lastClientMessageAt;
+            state.pendingDayChoice = 'restart';
+            state.pendingDayRestartApplied = true;
+            await persistSalesState(state);
+        } else {
+            if (state.pendingDayChoiceRecorded !== true) {
+                addHistory(state, 'user', 'Продолжить текущий диалог');
+                state.pendingDayChoiceRecorded = true;
+                await persistSalesState(state);
+            }
+        }
+
+        const replayResults = [];
+        let lastReplayResult = null;
+        for (const queuedMessage of queuedMessages) {
+            lastReplayResult = await processSalesMessageInner(
+                clientId,
+                queuedMessage,
+                { skipDayGate: true }
+            );
+            if (lastReplayResult?.text) replayResults.push(String(lastReplayResult.text).trim());
+        }
+
+        const latestState = await hydrateSalesState(clientId, clientName);
+        latestState.pendingDayMessages = [];
+        latestState.pendingDayPromptDate = null;
+        latestState.pendingDayChoice = null;
+        latestState.pendingDayChoiceRecorded = false;
+        latestState.pendingDayRestartApplied = false;
+        latestState.lastDayPromptResolvedDate = todayInMinsk;
+        latestState.lastClientMessageAt = lastClientMessageAt;
+        await persistSalesState(latestState);
+
+        return {
+            ...(lastReplayResult || {}),
+            text: [prefixText, ...replayResults].filter(Boolean).join('\n\n'),
+            project: latestState.project,
+            missing: calculateMissing(latestState),
+            stage: latestState.stage,
+            confirmationStatus: latestState.confirmation.status,
+            managerSummary: lastReplayResult?.managerSummary || null
+        };
+    }
+
+    // Повторная доставка/повторное нажатие уже обработанной кнопки
+    // не должна повторно сбрасывать заявку или добавлять фиктивные ответы.
+    if (
+        normalized.type === 'action' &&
+        normalized.tag === 'restart_confirm' &&
+        !state.pendingRestart &&
+        state.lastDayPromptResolvedDate === todayInMinsk &&
+        !(Array.isArray(state.pendingDayMessages) && state.pendingDayMessages.length)
+    ) {
+        return {
+            text: '', actions: [], project: state.project,
+            missing: calculateMissing(state), stage: state.stage,
+            intent: 'control', readyForManager: false,
+            confirmationStatus: state.confirmation.status, managerSummary: null
+        };
+    }
 
     // --------------------------------------------------------
     // START
@@ -10287,6 +10487,7 @@ function recordExternalMessage(clientId, role, content, meta = {}) {
             source: meta.source || 'external',
             sender: meta.sender || (role === 'user' ? 'client' : 'manager')
         });
+        if (role === 'user') state.lastClientMessageAt = new Date().toISOString();
         state.updatedAt = new Date().toISOString();
         await persistSalesState(state);
         return true;
