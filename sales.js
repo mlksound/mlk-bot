@@ -535,6 +535,10 @@ function createSalesState(clientId, clientName = '') {
         // Подтверждённость значений: confirmed / tentative / unknown / not_required.
         confirmationStatus: {},
 
+        // Клиент подтвердил наличие звукового райдера, но ещё не прислал его.
+        // Отдельно от lastAction: квалификация может продолжаться, а файл — прийти позже.
+        pendingSoundRider: false,
+
         // Необязательные вопросы после обязательной квалификации.
         optional: {
             asked: null,
@@ -1485,7 +1489,6 @@ function normalizeNotRequired(value) {
 
 
 function displayProjectValue(value) {
-    if (value === 'required') return 'Требуется';
     if (value === 'not_required') return 'Не требуется';
     if (value === 'unknown' || value === 'не знаю' || value === 'неизвестно') return 'Нужно уточнить';
     return value;
@@ -2892,6 +2895,7 @@ function cleanDependentFields(state) {
         p.soundDetails = null;
         p.backline = null;
         p.soundRider = null;
+        state.pendingSoundRider = false;
         if (state.deferredFields) {
             delete state.deferredFields.soundDetails;
             delete state.deferredFields.backline;
@@ -4319,10 +4323,7 @@ function getActions(state) {
         return [];
     }
 
-    if (
-        state.lastAction !== 'ask_sound_rider_yes' &&
-        state.lastAction !== 'ask_light_fixtures_yes'
-    ) {
+    if (state.lastAction !== 'ask_light_fixtures_yes') {
         state.lastAction =
             missing[0]?.action || null;
     }
@@ -7528,8 +7529,16 @@ function applyAction(
 
         if (value === 'yes') {
 
-            state.lastAction =
-                'ask_sound_rider_yes';
+            // Клиент подтвердил наличие райдера. Сохраняем это как
+            // отдельный факт, чтобы calculateMissing() не задавал вопрос
+            // о наличии повторно, пока клиент отправляет документ.
+            state.project.soundRider =
+                'Клиент подтвердил наличие звукового райдера; файл ожидается.';
+            state.confirmationStatus = state.confirmationStatus || {};
+            state.confirmationStatus.soundRider = 'tentative';
+            if (state.deferredFields) delete state.deferredFields.soundRider;
+            state.pendingSoundRider = true;
+            state.lastAction = null;
 
             return 'Хорошо, присылайте звуковой райдер.';
         }
@@ -7734,6 +7743,17 @@ async function processFileMessage(
         `[Файл: ${fileName}]`
     );
 
+    // Если клиент ранее подтвердил наличие звукового райдера,
+    // фиксируем факт получения файла в рамках ожидаемого райдера.
+    // Общая логика приёма и передачи файлов при этом не меняется.
+    if (state.pendingSoundRider || state.lastAction === 'ask_sound_rider_yes') {
+        state.project.soundRider = `Райдер получен: ${fileName}`;
+        state.confirmationStatus = state.confirmationStatus || {};
+        state.confirmationStatus.soundRider = 'confirmed';
+        state.pendingSoundRider = false;
+        if (state.lastAction === 'ask_sound_rider_yes') state.lastAction = 'ask_sound_rider_received';
+        if (state.deferredFields) delete state.deferredFields.soundRider;
+    }
 
     // Если bot.js когда-нибудь передаст извлечённый
     // текст файла — Sales Engine сможет его проанализировать.
@@ -9592,23 +9612,28 @@ addHistory(
                 // содержательный ответ напрямую. Короткие ответы вроде
                 // «текстом» не считаем самим содержанием райдера.
                 if (
-                    expectedField === 'soundRider' &&
+                    state.pendingSoundRider ||
                     state.lastAction === 'ask_sound_rider_yes'
                 ) {
                     const riderReply = userText.trim();
                     const isRiderMetaReply =
                         /^(текстом|файлом|в сообщении|позже|сейчас|пришлю|отправлю|да|есть)$/i.test(riderReply) ||
                         /(ты на связи|вы на связи|алло|ау|привет)/i.test(riderReply);
+                    const explicitlyAboutRider =
+                        /(?:по\s+райдеру|райдер[а-яё]*|в\s+райдере)/i.test(riderReply);
+                    const riderIsCurrentExpectedField = expectedField === 'soundRider';
 
                     if (isRiderMetaReply) {
                         // Это ответ о способе отправки или проверка связи,
                         // а не сами требования райдера.
                         extracted.soundRider = undefined;
-                    } else if (riderReply.length >= 5) {
-                        // Содержательный ответ (например, «требования простые»)
-                        // фиксируем напрямую, даже если модель не вернула поле.
+                    } else if ((riderIsCurrentExpectedField || explicitlyAboutRider) && riderReply.length >= 5) {
+                        // Не перехватываем ответ на следующий вопрос квалификации.
+                        // Позднее текстовое описание принимаем, если клиент явно
+                        // обозначил, что оно относится к звуковому райдеру.
                         extracted.soundRider = riderReply;
-                        state.lastAction = 'ask_sound_rider_received';
+                        state.pendingSoundRider = false;
+                        if (state.lastAction === 'ask_sound_rider_yes') state.lastAction = 'ask_sound_rider_received';
                     }
                 }
 
