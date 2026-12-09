@@ -1485,6 +1485,7 @@ function normalizeNotRequired(value) {
 
 
 function displayProjectValue(value) {
+    if (value === 'required') return 'Требуется';
     if (value === 'not_required') return 'Не требуется';
     if (value === 'unknown' || value === 'не знаю' || value === 'неизвестно') return 'Нужно уточнить';
     return value;
@@ -7527,17 +7528,10 @@ function applyAction(
 
         if (value === 'yes') {
 
-            // Клиент подтвердил наличие райдера. Сохраняем это как
-            // отдельный факт, чтобы calculateMissing() не задавал вопрос
-            // о наличии повторно, пока клиент отправляет документ.
-            state.project.soundRider =
-                'Клиент подтвердил наличие звукового райдера; файл ожидается.';
-            state.confirmationStatus = state.confirmationStatus || {};
-            state.confirmationStatus.soundRider = 'tentative';
-            if (state.deferredFields) delete state.deferredFields.soundRider;
-            state.lastAction = 'ask_sound_rider_yes';
+            state.lastAction =
+                'ask_sound_rider_yes';
 
-            return 'Пришлите, пожалуйста, звуковой райдер.';
+            return 'Хорошо, присылайте звуковой райдер.';
         }
 
         if (value === 'no') {
@@ -7740,16 +7734,6 @@ async function processFileMessage(
         `[Файл: ${fileName}]`
     );
 
-    // Если клиент ранее подтвердил наличие звукового райдера,
-    // фиксируем факт получения файла в рамках ожидаемого райдера.
-    // Общая логика приёма и передачи файлов при этом не меняется.
-    if (state.lastAction === 'ask_sound_rider_yes') {
-        state.project.soundRider = `Райдер получен: ${fileName}`;
-        state.confirmationStatus = state.confirmationStatus || {};
-        state.confirmationStatus.soundRider = 'confirmed';
-        state.lastAction = 'ask_sound_rider_received';
-        if (state.deferredFields) delete state.deferredFields.soundRider;
-    }
 
     // Если bot.js когда-нибудь передаст извлечённый
     // текст файла — Sales Engine сможет его проанализировать.
@@ -9608,6 +9592,7 @@ addHistory(
                 // содержательный ответ напрямую. Короткие ответы вроде
                 // «текстом» не считаем самим содержанием райдера.
                 if (
+                    expectedField === 'soundRider' &&
                     state.lastAction === 'ask_sound_rider_yes'
                 ) {
                     const riderReply = userText.trim();
